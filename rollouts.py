@@ -2,7 +2,8 @@
 
     MAX_CONCURRENT_ENVS=16 uv run server &
     uv run python -m assetopsgym.rollouts --agent tool_loop \\
-      --envs 16 --episodes 64 --variant refleak_mid --model ...
+      --envs 16 --episodes 64 --variant refleak_mid --model ... \\
+      --tag baseline --serving "fp8 kv cache, max-num-seqs 10"
 
 --envs worker threads each keep one session open (one
 AssetOpsBench server pair) and take episodes from a shared
@@ -17,6 +18,11 @@ model served elsewhere (a cluster node behind a tunnel), pass
 (GPU_LOG): the batch's utilisation, memory and GPU count come
 from the samples inside its time window. --gpus gives the count
 alone; without any of these only rollouts per hour is reported.
+
+With WANDB_PROJECT set the batch is one W&B run, tagged --tag
+(baseline or optimized) and any --tags, with the batch's
+settings and --serving (the model server's flags, as free
+text) as its config.
 """
 
 from __future__ import annotations
@@ -32,10 +38,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, ContextManager
 
-from assetopsgym.profiling import (GPUSampler, Profiler, VllmWork,
-                                   flatten, gpu_summary,
-                                   read_gpu_log, scrape, vllm_work,
-                                   wandb_run)
+from assetopsgym.profiling import (RUN_TAGS, GPUSampler, Profiler,
+                                   RunConfig, VllmWork, flatten,
+                                   gpu_summary, read_gpu_log,
+                                   scrape, vllm_work, wandb_run)
 
 # agent name -> its module (run_episode, make_client, NAME,
 # DEFAULT_LIMIT). The claude_ ones run on Claude's Messages API.
@@ -150,6 +156,13 @@ def main():
     p.add_argument("--vllm-metrics", default=None,
                    help="the vLLM server's /metrics URL: the batch "
                    "records what the server did meanwhile")
+    p.add_argument("--tag", choices=RUN_TAGS, required=True,
+                   help="the W&B run's tag: what it is compared as")
+    p.add_argument("--tags", nargs="*", default=[],
+                   help="more W&B tags")
+    p.add_argument("--serving", default=None,
+                   help="the model server's configuration, free "
+                   "text for the W&B config")
     a = p.parse_args()
 
     from assetopsgym import AssetOpsGymEnv
@@ -158,6 +171,12 @@ def main():
         raise RuntimeError(f"{AGENTS[a.agent]} is {mod.NAME!r}")
     limit = a.limit or mod.DEFAULT_LIMIT
     llm = mod.make_client()
+    # before the first episode's profile starts the run untagged
+    run = wandb_run(RunConfig(
+        tag=a.tag, tags=tuple(a.tags), agent=a.agent,
+        model=a.model, envs=a.envs, episodes=a.episodes,
+        variants=tuple(a.variant), seed0=a.seed0, limit=limit,
+        serving=a.serving))
 
     def open_env():
         return AssetOpsGymEnv(base_url=a.url,
@@ -185,7 +204,6 @@ def main():
             if a.vllm_metrics else None)
     batch = asdict(fold(a.agent, a.model, a.envs, done, errors,
                         started, wall_s, seen, work))
-    run = wandb_run()
     if run is not None:
         run.log(flatten({"batch": batch}))
     print(json.dumps(batch, indent=2))

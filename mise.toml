@@ -35,7 +35,7 @@ description = "Plan-Execute on Claude, in AssetOpsBench's environment"
 run = "uv run --no-sync --project ${AOB_DIR:-../AssetOpsBench} --with-editable '.[claude,profile]' python -P -m assetopsgym.claude_plan_execute"
 
 [tasks.rollouts]
-description = "N episodes at once, rollouts per GPU-hour; needs --agent --model --episodes"
+description = "N episodes at once, rollouts per GPU-hour; needs --agent --model --episodes --tag"
 run = "uv run python -m assetopsgym.rollouts"
 
 [tasks.baselines]

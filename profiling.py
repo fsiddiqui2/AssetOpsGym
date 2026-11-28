@@ -50,7 +50,7 @@ import threading
 import time
 import urllib.request
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -221,14 +221,39 @@ def flatten(d: dict, prefix: str = "", sep: str = "/") -> dict:
     return out
 
 
+RUN_TAGS = ("baseline", "optimized")  # what a batch is compared as
+
+
+@dataclass(frozen=True, slots=True)
+class RunConfig:
+    """What a batch of rollouts ran: the W&B run's config, and
+    `tag` plus `tags` its tags."""
+    tag: str  # one of RUN_TAGS
+    tags: tuple[str, ...]
+    agent: str
+    model: str
+    envs: int
+    episodes: int  # asked for
+    variants: tuple[str | None, ...]  # None: the server picks
+    seed0: int
+    limit: int  # turns or rounds
+    # the model server's flags, which the runner cannot see
+    serving: str | None
+
+
 _wandb_run: Any = None
 _wandb_tried = False
 
 
-def wandb_run():
-    """The process-wide W&B run, started on first use when WANDB_PROJECT is set; else None."""
+def wandb_run(config: RunConfig | None = None):
+    """The process-wide W&B run, started on first use when
+    WANDB_PROJECT is set; else None. `config` describes and tags
+    it, so it must come with the first use."""
     global _wandb_run, _wandb_tried
     if _wandb_run is not None or _wandb_tried:
+        if config is not None:
+            raise RuntimeError("the W&B run was started before "
+                               "its config was given")
         return _wandb_run
     _wandb_tried = True
     if not os.environ.get("WANDB_PROJECT"):
@@ -241,6 +266,10 @@ def wandb_run():
     _wandb_run = wandb.run or wandb.init(project=os.environ["WANDB_PROJECT"], job_type="profile",
                                          dir=os.environ.get("WANDB_DIR", "outputs"),
                                          config={k: v for k, v in os.environ.items() if k.startswith("AOG_")})
+    if config is not None:
+        _wandb_run.tags = (*_wandb_run.tags, config.tag,
+                           *config.tags)
+        _wandb_run.config.update(asdict(config))
     return _wandb_run
 
 

@@ -1,14 +1,18 @@
 """The profiler folds spans into the report's numbers; the sinks only fire when configured."""
 
 import json
+import sys
 import threading
 import time
+from types import SimpleNamespace as NS
 
 import pytest
 
-from assetopsgym.profiling import (GPUSampler, Profiler, flatten,
-                                   gpu_summary, read_gpu_log,
-                                   vllm_work)
+from assetopsgym import profiling
+from assetopsgym.profiling import (GPUSampler, Profiler, RunConfig,
+                                   flatten, gpu_summary,
+                                   read_gpu_log, vllm_work,
+                                   wandb_run)
 
 
 def test_spans_nest_per_thread_and_fold_by_name():
@@ -160,3 +164,64 @@ def test_vllm_work_is_the_difference_of_two_scrapes():
     idle = vllm_work(page(10, 1, 2, 5, 1, 9, 1, 1, 1),
                      page(10, 1, 2, 5, 1, 9, 1, 1, 1))
     assert idle.requests == 0 and idle.ttft_mean_s is None
+
+
+class FakeRun:
+    def __init__(self, config: dict):
+        self.tags, self.logged = (), []
+        self.config = dict(config)
+
+    def log(self, row: dict) -> None:
+        self.logged.append(row)
+
+
+@pytest.fixture
+def fake_wandb(monkeypatch):
+    """wandb.init's calls; nothing leaves the process."""
+    started = []
+
+    def init(project, job_type, dir, config):
+        started.append(project)
+        return FakeRun(config)
+
+    monkeypatch.setitem(sys.modules, "wandb",
+                        NS(run=None, init=init))
+    monkeypatch.setattr(profiling, "_wandb_run", None)
+    monkeypatch.setattr(profiling, "_wandb_tried", False)
+    monkeypatch.setenv("WANDB_PROJECT", "fake")
+    monkeypatch.delenv("AOG_PROFILE_DIR", raising=False)
+    return started
+
+
+def test_wandb_run_takes_tags_and_config_before_any_emit(
+        fake_wandb):
+    c = RunConfig(tag="optimized", tags=("fp8",), agent="tool_loop",
+                  model="m", envs=10, episodes=40,
+                  variants=("rl_fast.base", None), seed0=2000,
+                  limit=60, serving="fp8 kv cache")
+    run = wandb_run(c)
+    assert run.tags == ("optimized", "fp8")
+    assert run.config == {
+        "tag": "optimized", "tags": ("fp8",),
+        "agent": "tool_loop", "model": "m", "envs": 10,
+        "episodes": 40, "variants": ("rl_fast.base", None),
+        "seed0": 2000, "limit": 60, "serving": "fp8 kv cache"}
+    p = Profiler(episode_id="e")
+    with p.span("env.step"):
+        pass
+    p.emit(variant="healthy")  # an episode's profile: same run
+    assert fake_wandb == ["fake"] and len(run.logged) == 1
+    assert wandb_run() is run
+    with pytest.raises(RuntimeError):
+        wandb_run(c)  # too late: the run exists
+
+
+def test_a_single_episode_starts_the_run_without_a_config(
+        fake_wandb):
+    p = Profiler(episode_id="e")
+    with p.span("env.step"):
+        pass
+    p.emit(variant="healthy")
+    run = wandb_run()
+    assert run.tags == () and run.config == {}
+    assert fake_wandb == ["fake"] and len(run.logged) == 1
