@@ -140,7 +140,7 @@ Add a stage with `with env.prof.span("sim.something", rows=n): ...`; names are d
 | `claude_agent.py`, `claude_plan_execute.py` | the same two agents on Claude's Messages API (`uv sync --extra claude`; `ANTHROPIC_API_KEY` or an `ant auth login` profile; default model `claude-opus-5-5`). The tool loop caches its conversation prefix. No fallback model: a refusal ends the episode |
 | `rollouts.py` | runs many episodes at once for any agent (`--envs` sessions, `--episodes`, seeds from `--seed0`) and reports rollouts per hour and per GPU-hour; the server needs `MAX_CONCURRENT_ENVS` ≥ `--envs` |
 | `baselines.py`, `tests/` | reference policies, anchors, integration tests |
-| `agent.py` | zero-shot agent over any OpenAI-compatible endpoint (TokenRouter, vLLM): a tool-calling loop that keeps the whole conversation |
+| `agent.py` | zero-shot agent over any OpenAI-compatible endpoint (TokenRouter, vLLM): a tool-calling loop that keeps the whole conversation. Its prompt states the turn budget (`--max-turns`, default 60) and every tool result ends with the turns left; Plan-Execute states its rounds the same way |
 | `plan_execute.py` | AssetOpsBench's Plan-Execute agent, zero-shot, one run per decision round: each round plans, executes and ends in `advance_time`; the previous round's answer is carried as notes. Runs in AssetOpsBench's environment (`mise run plan-execute`); its code is unchanged |
 
 ## Known ceilings (deliberate, for the MVP)

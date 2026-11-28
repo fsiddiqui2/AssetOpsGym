@@ -35,6 +35,24 @@ NUDGE = "Keep going: use the tools, advance time, or call finish."
 GUIDE = ("Work like an engineer on shift: check the data, decide how far to advance time, and act on evidence. "
          "Tool results longer than a few thousand characters are cut off, so prefer sensor_stats over a time "
          "window, and pass sensors and a small limit to history.")
+# the agent's own cap, which the gym does not know: said once
+# in every agent's prompt, in its own unit
+BUDGET = ("You have {limit} {unit} for the whole shift; when "
+          "they run out the shift ends as if you had called "
+          "finish. Pace advance_time so they cover all of it.")
+TURNS = ("turns (each reply of yours is one turn, reads "
+         "included, however many tools it calls)")
+
+
+def guide(limit: int, unit: str) -> str:
+    """GUIDE plus the agent's budget."""
+    return GUIDE + " " + BUDGET.format(limit=limit, unit=unit)
+
+
+def turns_left(n: int) -> str:
+    """Ends each tool result. The conversation only grows, so
+    the server's prefix cache still holds."""
+    return f"\n[turns left: {n}]"
 
 
 def tool_data(obs):
@@ -90,7 +108,8 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None, max_turns: in
     tools = [{"type": "function", "function": {"name": t.name, "description": t.description[:1000],
                                                "parameters": t.input_schema or {"type": "object", "properties": {}}}}
              for t in env.list_tools()]
-    messages = [{"role": "system", "content": meta["instruction"] + "\n\n" + GUIDE},
+    messages = [{"role": "system", "content": meta["instruction"] + "\n\n"
+                 + guide(max_turns, TURNS)},
                 {"role": "user", "content": "Your shift starts now."}]
     nudges, step = 0, None
     prof.meta["stopped"] = "turn limit"  # unless something else does
@@ -123,7 +142,10 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None, max_turns: in
             except ValueError:
                 args = {}
             step = call_tool(env, prof, tc.function.name, args)
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text(step.observation)})
+            messages.append({
+                "role": "tool", "tool_call_id": tc.id,
+                "content": tool_text(step.observation)
+                + turns_left(max_turns - turn - 1)})
             if step.done:
                 break
         if step is not None and step.done:

@@ -24,10 +24,12 @@ class Model:
 
     def __init__(self, fail_at: int, error: Exception):
         self.fail_at, self.error, self.n = fail_at, error, 0
+        self.sent = []  # each request's messages
         self.chat = NS(completions=NS(create=self.create))
 
     def create(self, model, messages, tools, temperature):
         assert temperature == 0
+        self.sent.append(list(messages))
         self.n += 1
         if self.n > self.fail_at:
             raise self.error
@@ -75,3 +77,17 @@ def test_any_other_bad_request_is_raised():
     with pytest.raises(BadRequestError):
         A.run_episode(Env(), Model(0, bad_request("no such tool")),
                       "m", None, 10)
+
+
+def test_the_prompt_states_the_turn_budget_and_counts_down():
+    env, model = Env(), Model(99, RuntimeError())
+    out = A.run_episode(env, model, "m", None, 3)
+    assert out["stopped"] == "turn limit"
+    first, second, third = model.sent
+    assert first[0]["role"] == "system"
+    assert "You have 3 turns" in first[0]["content"]
+    assert second[-1]["content"].endswith("[turns left: 2]")
+    assert third[-1]["content"].endswith("[turns left: 1]")
+    # only appended to: the prefix cache holds across turns
+    assert third[:len(second)] == second
+    assert second[:len(first)] == first

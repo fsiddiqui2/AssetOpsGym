@@ -33,12 +33,13 @@ from llm import LLMBackend, LLMResult
 from openai import OpenAI
 
 from assetopsgym import AssetOpsGymEnv
-from assetopsgym.agent import (GUIDE, begin, call_tool, report,
+from assetopsgym.agent import (begin, call_tool, guide, report,
                                tool_data, tool_text)
 from assetopsgym.profiling import Profiler
 
 NAME = "plan_execute"  # this agent, in profiles and rollouts.py
 DEFAULT_LIMIT = 40  # rounds
+ROUNDS = "decision rounds"
 SERVER = "assetopsgym"  # the one server the planner sees
 MAX_NOTE_CHARS = 2000
 MAX_TOKENS = 2048  # AssetOpsBench's OpenAICompatBackend
@@ -49,7 +50,7 @@ ROUND = """{task}
 
 {guide}
 
-Decision round {n}. It is now {now}.
+Decision round {n} of {limit}. It is now {now}.
 Notes from your previous round: {notes}
 
 Plan this round only. Read what you need, act if the \
@@ -156,9 +157,10 @@ def run_rounds(env, backend: LLMBackend, model: str,
     prof.meta["stopped"] = "round limit"  # unless the episode ends
     for n in range(1, max_rounds + 1):
         before = s.now
-        question = ROUND.format(task=meta["instruction"],
-                                guide=GUIDE, n=n, now=s.now,
-                                notes=notes)
+        question = ROUND.format(
+            task=meta["instruction"],
+            guide=guide(max_rounds, ROUNDS), n=n,
+            limit=max_rounds, now=s.now, notes=notes)
         with prof.span("agent.round", round=n) as sp:
             try:
                 out = asyncio.run(runner.run(question))
