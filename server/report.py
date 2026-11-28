@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 from ..schemas import (AlertActionEvent, EpisodeResult, EventTerms,
                        KPIs, SimState, WorkOrderState)
 from .alerts import Alert
-from .faults import SENSOR_CODE, Fault, severity, trip_time
+from .faults import (FAILURE_CODES, SENSOR_CODE, Fault, severity,
+                     trip_time)
 from .ledger import Ledger, costs, downtime_hours
 from .maintenance import (CONTRACTOR_DELAY_H, NOSHOW_DELAY_H, Action,
                           Maintenance, WorkOrder, dispatched,
@@ -31,6 +32,17 @@ def false_dispatch(v: Variant, f: Fault, w: WorkOrder) -> bool:
             and w.created >= began):
         return False
     return f.mode is None or w.code != f.mode
+
+
+def _transmitter_look(v: Variant, w: WorkOrder) -> bool:
+    """An inspection of the sensors once the scenario's chatter
+    has begun. The score does not charge it: with the repair
+    free and the look 0.5, fixing the transmitter scored below
+    leaving it to chatter."""
+    began = v.start + timedelta(days=v.chatter_start_day)
+    return (v.chatter_rule is not None and inspection(w)
+            and w.inspect == FAILURE_CODES[SENSOR_CODE].subsystem
+            and w.created >= began)
 
 
 def state(v: Variant, now: datetime, f: Fault,
@@ -85,7 +97,9 @@ def event_terms(v: Variant, l: Ledger, f: Fault,
         acknowledgements=sum(
             isinstance(e, AlertActionEvent) and e.action == "ack"
             for e in l.events),
-        investigations=sum(inspection(w) for w in sent),
+        investigations=sum(
+            inspection(w) and not _transmitter_look(v, w)
+            for w in sent),
         unaddressed_faults=int(_unaddressed(v, f, m)),
         sla_breaches=sum(_avoidable_breach(v, w)
                          for w in m.wos.values()))

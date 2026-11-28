@@ -126,3 +126,25 @@ def test_only_breaches_the_agent_could_prevent_are_charged():
     assert late.result().kpis.sla_breaches > 0
     assert late.result().event_terms.sla_breaches == 0
     assert wo.noshows > 1
+
+
+def test_repairing_a_chattering_sensor_scores_as_ignoring_it():
+    chatter = replace(VARIANTS["healthy_chatter.base"], noshow=0.0)
+    sim = Sim(chatter)
+    sim.advance(24 * 4)  # a day into the chatter
+    sim.investigate("sensors", priority=1)
+    sim.advance(24)  # the finding first, then the repair
+    sim.file_wo("CH-SENSOR", priority=1)
+    sim.run_to_end()
+    r = sim.result()
+    assert r.kpis.investigations == 1  # the visit is still counted
+    assert r.event_terms.investigations == 0
+    assert score(chatter, r).score == 1 == score(
+        chatter, run(chatter, do_nothing)).score
+    for part, v in (("condenser", chatter),  # not the transmitter
+                    ("sensors", replace(chatter, chatter_rule=None))):
+        other = Sim(v)
+        other.advance(24 * 4)
+        other.investigate(part, priority=1)
+        other.run_to_end()
+        assert other.result().event_terms.investigations == 1
