@@ -34,6 +34,10 @@ run = "uv run --extra claude python -m assetopsgym.claude_agent"
 description = "Plan-Execute on Claude, in AssetOpsBench's environment"
 run = "uv run --no-sync --project ${AOB_DIR:-../AssetOpsBench} --with-editable '.[claude,profile]' python -P -m assetopsgym.claude_plan_execute"
 
+[tasks.search-agent]
+description = "parallel best-of-K search agent; needs --model (--width, --gate, --select)"
+run = "uv run python -m assetopsgym.search_agent"
+
 [tasks.rollouts]
 description = "N episodes at once, rollouts per GPU-hour; needs --agent --model --episodes"
 run = "uv run python -m assetopsgym.rollouts"

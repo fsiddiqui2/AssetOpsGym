@@ -29,6 +29,7 @@ import queue
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, ContextManager
 
@@ -42,7 +43,8 @@ from assetopsgym.profiling import (GPUSampler, Profiler, VllmWork,
 AGENTS = {"tool_loop": "assetopsgym.agent",
           "plan_execute": "assetopsgym.plan_execute",
           "claude_tool_loop": "assetopsgym.claude_agent",
-          "claude_plan_execute": "assetopsgym.claude_plan_execute"}
+          "claude_plan_execute": "assetopsgym.claude_plan_execute",
+          "search": "assetopsgym.search_agent"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,22 +152,28 @@ def main():
     p.add_argument("--vllm-metrics", default=None,
                    help="the vLLM server's /metrics URL: the batch "
                    "records what the server did meanwhile")
+    from assetopsgym import AssetOpsGymEnv, search_agent
+    search_agent.add_args(p.add_argument_group("--agent search"))
     a = p.parse_args()
 
-    from assetopsgym import AssetOpsGymEnv
     mod = importlib.import_module(AGENTS[a.agent])
     if mod.NAME != a.agent:
         raise RuntimeError(f"{AGENTS[a.agent]} is {mod.NAME!r}")
     limit = a.limit or mod.DEFAULT_LIMIT
     llm = mod.make_client()
+    run_episode, label = mod.run_episode, a.agent
+    if a.agent == search_agent.NAME:
+        search = search_agent.from_args(a)
+        run_episode = partial(mod.run_episode, search=search)
+        label = search.label
 
     def open_env():
         return AssetOpsGymEnv(base_url=a.url,
                               message_timeout_s=300).sync()
 
     def run_one(env, job: Job) -> dict:
-        return mod.run_episode(env, llm, a.model, job.variant,
-                               limit, Profiler(), job.seed)
+        return run_episode(env, llm, a.model, job.variant,
+                           limit, Profiler(), job.seed)
 
     key = os.environ.get("OPENAI_API_KEY")
     before = scrape(a.vllm_metrics, key) if a.vllm_metrics else None
@@ -183,7 +191,7 @@ def main():
         seen = {**seen, "gpus": a.gpus}
     work = (vllm_work(before, scrape(a.vllm_metrics, key))
             if a.vllm_metrics else None)
-    batch = asdict(fold(a.agent, a.model, a.envs, done, errors,
+    batch = asdict(fold(label, a.model, a.envs, done, errors,
                         started, wall_s, seen, work))
     run = wandb_run()
     if run is not None:

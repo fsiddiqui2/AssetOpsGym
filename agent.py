@@ -70,6 +70,33 @@ def call_tool(env, prof: Profiler, name: str, args: dict):
     return step
 
 
+def tool_specs(env) -> list[dict]:
+    """The gym's tools in the OpenAI chat format."""
+    return [{"type": "function", "function": {
+        "name": t.name, "description": t.description[:1000],
+        "parameters": t.input_schema
+        or {"type": "object", "properties": {}}}}
+        for t in env.list_tools()]
+
+
+def run_calls(env, prof: Profiler, tool_calls, messages: list):
+    """Run one assistant message's tool calls in order, each
+    result appended to messages; stops at the call that ends
+    the episode. Returns the last step."""
+    step = None
+    for tc in tool_calls:
+        try:
+            args = json.loads(tc.function.arguments or "{}")
+        except ValueError:
+            args = {}
+        step = call_tool(env, prof, tc.function.name, args)
+        messages.append({"role": "tool", "tool_call_id": tc.id,
+                         "content": tool_text(step.observation)})
+        if step.done:
+            break
+    return step
+
+
 def begin(env, prof: Profiler, variant: str | None,
           seed: int | None) -> dict:
     """Reset the gym; the episode's id and seed go on the profile.
@@ -87,9 +114,7 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None, max_turns: in
                 seed: int | None = None) -> dict:
     prof = prof or Profiler()
     meta = begin(env, prof, variant, seed)
-    tools = [{"type": "function", "function": {"name": t.name, "description": t.description[:1000],
-                                               "parameters": t.input_schema or {"type": "object", "properties": {}}}}
-             for t in env.list_tools()]
+    tools = tool_specs(env)
     messages = [{"role": "system", "content": meta["instruction"] + "\n\n" + GUIDE},
                 {"role": "user", "content": "Your shift starts now."}]
     nudges, step = 0, None
@@ -117,15 +142,7 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None, max_turns: in
                 break
             messages.append({"role": "user", "content": NUDGE})
             continue
-        for tc in msg.tool_calls:
-            try:
-                args = json.loads(tc.function.arguments or "{}")
-            except ValueError:
-                args = {}
-            step = call_tool(env, prof, tc.function.name, args)
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text(step.observation)})
-            if step.done:
-                break
+        step = run_calls(env, prof, msg.tool_calls, messages)
         if step is not None and step.done:
             prof.meta["stopped"] = None  # the episode ended itself
             break
