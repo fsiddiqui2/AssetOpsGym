@@ -44,7 +44,12 @@ AGENTS = {"tool_loop": "assetopsgym.agent",
           "plan_execute": "assetopsgym.plan_execute",
           "claude_tool_loop": "assetopsgym.claude_agent",
           "claude_plan_execute": "assetopsgym.claude_plan_execute",
-          "search": "assetopsgym.search_agent"}
+          "search": "assetopsgym.search_agent",
+          "memory": "assetopsgym.memory_agent",
+          "reflect": "assetopsgym.reflect_agent"}
+# agents with settings of their own: each module has add_args,
+# from_args (-> a config with .label) and run_episode(config=)
+CONFIGURABLE = ("search", "memory", "reflect")
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,8 +157,10 @@ def main():
     p.add_argument("--vllm-metrics", default=None,
                    help="the vLLM server's /metrics URL: the batch "
                    "records what the server did meanwhile")
-    from assetopsgym import AssetOpsGymEnv, search_agent
-    search_agent.add_args(p.add_argument_group("--agent search"))
+    from assetopsgym import AssetOpsGymEnv
+    for name in CONFIGURABLE:
+        importlib.import_module(AGENTS[name]).add_args(
+            p.add_argument_group(f"--agent {name}"))
     a = p.parse_args()
 
     mod = importlib.import_module(AGENTS[a.agent])
@@ -162,10 +169,10 @@ def main():
     limit = a.limit or mod.DEFAULT_LIMIT
     llm = mod.make_client()
     run_episode, label = mod.run_episode, a.agent
-    if a.agent == search_agent.NAME:
-        search = search_agent.from_args(a)
-        run_episode = partial(mod.run_episode, search=search)
-        label = search.label
+    if a.agent in CONFIGURABLE:
+        config = mod.from_args(a)
+        run_episode = partial(mod.run_episode, config=config)
+        label = config.label
 
     def open_env():
         return AssetOpsGymEnv(base_url=a.url,

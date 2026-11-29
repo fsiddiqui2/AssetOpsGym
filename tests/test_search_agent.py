@@ -94,7 +94,7 @@ class Env:
 def run(model, search, turns=10):
     env = Env()
     out = S.run_episode(env, model, "m", None, turns,
-                        search=search)
+                        config=search)
     return env, out
 
 
@@ -170,7 +170,7 @@ def test_always_samples_every_turn_concurrently():
     by = out["profile"]["by_name"]
     assert by["llm.sample"]["count"] == 8
     assert by["search.decide"]["count"] == 2
-    assert out["profile"]["meta"]["search"]["width"] == 4
+    assert out["profile"]["meta"]["config"]["width"] == 4
 
 
 def test_sequential_is_one_request_at_a_time():

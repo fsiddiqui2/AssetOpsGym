@@ -88,6 +88,7 @@ OPENAI_BASE_URL=https://api.tokenrouter.com/v1 OPENAI_API_KEY=... \
 mise run plan-execute -- --variant refleak_mid --model Qwen/Qwen2.5-3B-Instruct   # AssetOpsBench's Plan-Execute agent
 mise run claude-agent -- --variant rl_fast.base   # either agent on Claude: claude-agent, claude-plan-execute
 mise run search-agent -- --variant rl_masked_by_blips.base --model Qwen/Qwen2.5-7B-Instruct --width 4   # parallel best-of-K search
+uv run python -m assetopsgym.memory_agent --model ... --window 8    # or reflect_agent --rounds 1; rollouts.py --agent memory|reflect
 infra/serve.sh                                 # vLLM on :8001 (GPU box); agent: OPENAI_BASE_URL=http://localhost:8001/v1
 infra/mlx.sh                                   # or Qwen3-8B 4-bit on :8001 on an Apple-silicon laptop; --model mlx-community/Qwen3-8B-4bit
 uv run openenv validate . --level static       # manifest check
@@ -143,6 +144,8 @@ Add a stage with `with env.prof.span("sim.something", rows=n): ...`; names are d
 | `baselines.py`, `tests/` | reference policies, anchors, integration tests |
 | `agent.py` | zero-shot agent over any OpenAI-compatible endpoint (TokenRouter, vLLM): a tool-calling loop that keeps the whole conversation |
 | `search_agent.py`, `verifier.py` | parallel best-of-K search: the tool loop, but a turn that would change the world (`--gate decisions`, the default) or every turn (`--gate always`) samples `--width` candidates concurrently at `--temperature`, and one is picked by the same model as judge (`--select judge`) or by majority vote (`--select vote`). Only the picked step reaches `env.step()`; the judge sees only the conversation. Width 1 under the decisions gate is the tool loop. `rollouts.py --agent search` takes the same flags, so episode concurrency × search width can be swept. Profile: `llm.sample`/`llm.judge` per request, `search.decide` per turn (wall) |
+| `memory_agent.py` | bounded memory: the tool loop, but once more than `--window` turns have piled up the oldest are folded into notes (one temperature-0 request, no tools) and the model sees only the notes plus the newest turns. Keeps the prompt from growing every turn and the episode from stopping on a full context |
+| `reflect_agent.py` | sequential reflection: the greedy step, then up to `--rounds` critiques of a world-changing step (check it against the evidence, call the same or better tools); only the final step joins the conversation. `--rounds 0` is the tool loop. With `search_agent.py`, compares spending extra inference in sequence with spending it in parallel |
 | `plan_execute.py` | AssetOpsBench's Plan-Execute agent, zero-shot, one run per decision round: each round plans, executes and ends in `advance_time`; the previous round's answer is carried as notes. Runs in AssetOpsBench's environment (`mise run plan-execute`); its code is unchanged |
 
 ## Known ceilings (deliberate, for the MVP)

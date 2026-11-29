@@ -108,11 +108,15 @@ def vote(cands: list[Candidate]) -> int:
     return next(i for i, k in enumerate(keys) if counts[k] == top)
 
 
+def calls_text(c: Candidate) -> str:
+    return "; ".join(f"{x.name}({x.arguments})"
+                     for x in c.calls) or "no tool call"
+
+
 def listing(cands: list[Candidate]) -> str:
     rows = []
     for i, c in enumerate(cands, 1):
-        calls = "; ".join(f"{x.name}({x.arguments})"
-                          for x in c.calls) or "no tool call"
+        calls = calls_text(c)
         why = c.text.strip()[:MAX_REASON_CHARS]
         rows.append(f"Step {i}: {calls}"
                     + (f"\n  Reasoning: {why}" if why else ""))

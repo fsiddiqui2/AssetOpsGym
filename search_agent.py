@@ -27,7 +27,7 @@ Profile: each candidate is an llm.sample span and the judge an
 llm.judge span, so llm_s sums request-seconds over concurrent
 requests (it can exceed wall time); search.decide spans are
 the wall time per turn. The config is in profile meta
-`search`, and the agent name in summaries is Search.label.
+`config`, and the agent name in summaries is Search.label.
 """
 
 from __future__ import annotations
@@ -38,12 +38,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 
-from openai import BadRequestError, OpenAI
+from openai import OpenAI
 
 from assetopsgym import AssetOpsGymEnv
-from assetopsgym.agent import (GUIDE, NUDGE, begin, call_tool,
-                               make_client, report, run_calls,
-                               tool_specs)
+from assetopsgym.agent import (begin, drive, first_messages,
+                               make_client, report, tool_specs)
 from assetopsgym.profiling import Profiler
 from assetopsgym.verifier import (Candidate, candidate, decides,
                                   distinct, judge, vote)
@@ -142,47 +141,25 @@ def choose(llm: OpenAI, model: str, messages: list, tools: list,
 def run_episode(env, llm: OpenAI, model: str, variant: str | None,
                 max_turns: int, prof: Profiler | None = None,
                 seed: int | None = None,
-                search: Search = DEFAULT) -> dict:
+                config: Search = DEFAULT) -> dict:
     prof = prof or Profiler()
     meta = begin(env, prof, variant, seed)
-    prof.meta["search"] = asdict(search)
+    prof.meta["config"] = asdict(config)
     tools = tool_specs(env)
-    messages = [{"role": "system",
-                 "content": meta["instruction"] + "\n\n" + GUIDE},
-                {"role": "user", "content": "Your shift starts now."}]
-    nudges, step = 0, None
-    prof.meta["stopped"] = "turn limit"  # unless something else does
-    for turn in range(max_turns):
+    messages = first_messages(meta)
+
+    def decide(turn: int):
         with prof.span("search.decide", turn=turn) as sp:
-            try:
-                cands = propose(llm, model, messages, tools,
-                                search, prof, turn)
-                best = choose(llm, model, messages, tools, cands,
-                              search, prof, turn)
-            except BadRequestError as e:
-                # the conversation outgrew the model, as agent.py
-                if "context length" not in str(e):
-                    raise
-                prof.meta["stopped"] = "context full"
-                break
+            cands = propose(llm, model, messages, tools, config,
+                            prof, turn)
+            best = choose(llm, model, messages, tools, cands,
+                          config, prof, turn)
             sp.set(candidates=len(cands), distinct=distinct(cands),
                    pick=cands.index(best))
-        msg = best.message
-        messages.append(msg.model_dump(exclude_none=True))
-        if not msg.tool_calls:
-            nudges += 1
-            if nudges > 2:
-                prof.meta["stopped"] = "no tool calls"
-                break
-            messages.append({"role": "user", "content": NUDGE})
-            continue
-        step = run_calls(env, prof, msg.tool_calls, messages)
-        if step is not None and step.done:
-            prof.meta["stopped"] = None  # the episode ended itself
-            break
-    if step is None or not step.done:  # out of turns: score it
-        step = call_tool(env, prof, "finish", {})
-    return report(step, prof, model, search.label, messages)
+        return best.message
+
+    step = drive(env, prof, messages, max_turns, decide)
+    return report(step, prof, model, config.label, messages)
 
 
 def add_args(p: argparse._ActionsContainer) -> None:
@@ -222,7 +199,7 @@ def main():
                         message_timeout_s=300).sync() as env:
         out = run_episode(env, make_client(), a.model, a.variant,
                           a.max_turns, seed=a.seed,
-                          search=from_args(a))
+                          config=from_args(a))
     print(json.dumps(out, indent=2))
 
 
