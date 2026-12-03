@@ -198,14 +198,18 @@ def test_wandb_run_takes_tags_and_config_before_any_emit(
     c = RunConfig(tag="optimized", tags=("fp8",), agent="tool_loop",
                   model="m", envs=10, episodes=40,
                   variants=("rl_fast.base", None), seed0=2000,
-                  limit=60, serving="fp8 kv cache")
+                  limit=60, serving="fp8 kv cache",
+                  gpu="RTX A6000 48 GB", server="vLLM 0.32.0",
+                  context=40960)
     run = wandb_run(c)
     assert run.tags == ("optimized", "fp8")
     assert run.config == {
         "tag": "optimized", "tags": ("fp8",),
         "agent": "tool_loop", "model": "m", "envs": 10,
         "episodes": 40, "variants": ("rl_fast.base", None),
-        "seed0": 2000, "limit": 60, "serving": "fp8 kv cache"}
+        "seed0": 2000, "limit": 60, "serving": "fp8 kv cache",
+        "gpu": "RTX A6000 48 GB", "server": "vLLM 0.32.0",
+        "context": 40960}
     p = Profiler(episode_id="e")
     with p.span("env.step"):
         pass

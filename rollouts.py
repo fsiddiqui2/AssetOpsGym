@@ -21,8 +21,9 @@ alone; without any of these only rollouts per hour is reported.
 
 With WANDB_PROJECT set the batch is one W&B run, tagged --tag
 (baseline or optimized) and any --tags, with the batch's
-settings and --serving (the model server's flags, as free
-text) as its config.
+settings and the model server's side, which the runner cannot
+see (--serving for its flags as free text, --gpu, --server,
+--context), as its config.
 """
 
 from __future__ import annotations
@@ -163,6 +164,12 @@ def main():
     p.add_argument("--serving", default=None,
                    help="the model server's configuration, free "
                    "text for the W&B config")
+    p.add_argument("--gpu", default=None,
+                   help="the serving GPU and node, for the config")
+    p.add_argument("--server", default=None,
+                   help="the model server and its version")
+    p.add_argument("--context", type=int, default=None,
+                   help="the served model's context, tokens")
     a = p.parse_args()
 
     from assetopsgym import AssetOpsGymEnv
@@ -176,7 +183,8 @@ def main():
         tag=a.tag, tags=tuple(a.tags), agent=a.agent,
         model=a.model, envs=a.envs, episodes=a.episodes,
         variants=tuple(a.variant), seed0=a.seed0, limit=limit,
-        serving=a.serving))
+        serving=a.serving, gpu=a.gpu, server=a.server,
+        context=a.context))
 
     def open_env():
         return AssetOpsGymEnv(base_url=a.url,

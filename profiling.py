@@ -237,8 +237,11 @@ class RunConfig:
     variants: tuple[str | None, ...]  # None: the server picks
     seed0: int
     limit: int  # turns or rounds
-    # the model server's flags, which the runner cannot see
-    serving: str | None
+    # the model server's side, which the runner cannot see
+    serving: str | None  # its flags, free text
+    gpu: str | None  # e.g. "RTX A6000 48 GB, ins093"
+    server: str | None  # e.g. "vLLM 0.32.0+cu129"
+    context: int | None  # the served model's limit, tokens
 
 
 _wandb_run: Any = None
