@@ -11,8 +11,8 @@ import pytest
 from assetopsgym import profiling
 from assetopsgym.profiling import (GPUSampler, Profiler, RunConfig,
                                    flatten, gpu_summary,
-                                   read_gpu_log, vllm_work,
-                                   wandb_run)
+                                   log_episodes, read_gpu_log,
+                                   vllm_work, wandb_run)
 
 
 def test_spans_nest_per_thread_and_fold_by_name():
@@ -166,13 +166,27 @@ def test_vllm_work_is_the_difference_of_two_scrapes():
     assert idle.requests == 0 and idle.ttft_mean_s is None
 
 
+class FakeArtifact:
+    def __init__(self, name: str, type: str):
+        self.name, self.type, self.dirs = name, type, []
+
+    def add_dir(self, path: str) -> None:
+        self.dirs.append(path)
+
+
 class FakeRun:
+    id = "r1"
+
     def __init__(self, config: dict):
         self.tags, self.logged = (), []
         self.config = dict(config)
+        self.artifacts = []
 
     def log(self, row: dict) -> None:
         self.logged.append(row)
+
+    def log_artifact(self, art: FakeArtifact) -> None:
+        self.artifacts.append(art)
 
 
 @pytest.fixture
@@ -185,7 +199,8 @@ def fake_wandb(monkeypatch):
         return FakeRun(config)
 
     monkeypatch.setitem(sys.modules, "wandb",
-                        NS(run=None, init=init))
+                        NS(run=None, init=init,
+                           Artifact=FakeArtifact))
     monkeypatch.setattr(profiling, "_wandb_run", None)
     monkeypatch.setattr(profiling, "_wandb_tried", False)
     monkeypatch.setenv("WANDB_PROJECT", "fake")
@@ -245,3 +260,12 @@ def test_an_episode_logs_each_kpi_and_score_term(fake_wandb):
     assert row["profile/kpis/alert_load"] == 12
     assert row["profile/event_terms/false_dispatches"] == 1
     assert row["profile/event_score/cost"] == 4.0
+
+
+def test_a_batch_directory_is_uploaded_as_one_artifact(
+        fake_wandb, tmp_path):
+    run = wandb_run()
+    log_episodes(run, tmp_path)
+    (art,) = run.artifacts
+    assert (art.name, art.type) == ("episodes-r1", "episodes")
+    assert art.dirs == [str(tmp_path)]

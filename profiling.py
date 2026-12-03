@@ -276,6 +276,16 @@ def wandb_run(config: RunConfig | None = None):
     return _wandb_run
 
 
+def log_episodes(run, directory: Path) -> None:
+    """Upload a batch's AOG_PROFILE_DIR (episodes.jsonl,
+    profile.jsonl, transcripts/) to its W&B run as one artifact.
+    Give each batch its own directory: all of it is uploaded."""
+    import wandb
+    art = wandb.Artifact(f"episodes-{run.id}", type="episodes")
+    art.add_dir(str(directory))
+    run.log_artifact(art)
+
+
 class GPUSampler:
     """Polls nvidia-smi for utilisation and memory on a background thread.
 

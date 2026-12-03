@@ -23,7 +23,9 @@ With WANDB_PROJECT set the batch is one W&B run, tagged --tag
 (baseline or optimized) and any --tags, with the batch's
 settings and the model server's side, which the runner cannot
 see (--serving for its flags as free text, --gpu, --server,
---context), as its config.
+--context), as its config. With AOG_PROFILE_DIR also set, that
+directory (the episodes and transcripts) is uploaded to the run
+as an artifact, so give each batch its own.
 """
 
 from __future__ import annotations
@@ -41,8 +43,9 @@ from typing import Any, Callable, ContextManager
 
 from assetopsgym.profiling import (RUN_TAGS, GPUSampler, Profiler,
                                    RunConfig, VllmWork, flatten,
-                                   gpu_summary, read_gpu_log,
-                                   scrape, vllm_work, wandb_run)
+                                   gpu_summary, log_episodes,
+                                   read_gpu_log, scrape,
+                                   vllm_work, wandb_run)
 
 # agent name -> its module (run_episode, make_client, NAME,
 # DEFAULT_LIMIT). The claude_ ones run on Claude's Messages API.
@@ -214,6 +217,9 @@ def main():
                         started, wall_s, seen, work))
     if run is not None:
         run.log(flatten({"batch": batch}))
+        saved = os.environ.get("AOG_PROFILE_DIR")
+        if saved:
+            log_episodes(run, Path(saved))
     print(json.dumps(batch, indent=2))
 
 
