@@ -225,3 +225,19 @@ def test_a_single_episode_starts_the_run_without_a_config(
     run = wandb_run()
     assert run.tags == () and run.config == {}
     assert fake_wandb == ["fake"] and len(run.logged) == 1
+
+
+def test_an_episode_logs_each_kpi_and_score_term(fake_wandb):
+    from assetopsgym.agent import report
+    result = {"variant": "rl_fast.base", "end_reason": "x",
+              "kpis": {"downtime_hours": 3.5, "alert_load": 12},
+              "event_terms": {"false_dispatches": 1},
+              "event_score": {"cost": 4.0, "score": 0.9}}
+    step = NS(reward=0.9,
+              observation=NS(metadata={"result": result}))
+    report(step, Profiler(episode_id="e"), "m", "tool_loop", [])
+    row = wandb_run().logged[0]
+    assert row["profile/kpis/downtime_hours"] == 3.5
+    assert row["profile/kpis/alert_load"] == 12
+    assert row["profile/event_terms/false_dispatches"] == 1
+    assert row["profile/event_score/cost"] == 4.0

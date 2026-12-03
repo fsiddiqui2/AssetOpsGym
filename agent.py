@@ -167,6 +167,11 @@ def report(step, prof: Profiler, model: str, agent: str,
                         variant=result.get("variant"), model=model, score=step.reward,
                         end_reason=result.get("end_reason"),
                         episode_id=prof.episode_id,
+                        # each KPI and score term is its own
+                        # column in the sinks
+                        kpis=result.get("kpis"),
+                        event_terms=result.get("event_terms"),
+                        event_score=result.get("event_score"),
                         server=(result.get("profile") or {}).get("derived"))
     d = profile["derived"]
     summary = {
