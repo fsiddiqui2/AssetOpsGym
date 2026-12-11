@@ -105,6 +105,19 @@ with AssetOpsGymEnv(base_url="http://localhost:8000").sync() as env:
 
 Rewards only flow through `step()`, which is OpenEnv's simulation path. `list_tools`/`call_tool` on the client use the direct `/mcp` route: same tools, no reward.
 
+## Eval runs (T9)
+
+`infra/t9.sh` runs each agent (`AGENTS`, default tool loop, memory, and search at K=4 both adaptive and fixed) on every suite base variant × 3 test seeds (2000–2002), the full 60 days, against the model on :8001, then writes `runs/t9/table.md`: mean score ± 95% t-interval per agent and scenario, the do-nothing, threshold and oracle policies on the same seeds as reference rows, and how each agent ran (simulated days it drove itself before its loop stopped, why it stopped, tokens and LLM seconds per episode). `uv run python -m assetopsgym.eval_table <episodes.jsonl>...` rebuilds the table from any runs.
+
+```bash
+GPU=a100 MODEL=Qwen/Qwen3-8B infra/gcp.sh up spot   # serve.sh turns Qwen3's thinking off
+GPU=a100 infra/gcp.sh tunnel                        # in its own tab
+MAX_CONCURRENT_ENVS=8 uv run server                 # in its own tab
+infra/t9.sh                                         # ENVS=8 SEEDS=3 by default
+```
+
+The search agent's `--gate adaptive` samples one extra candidate on a decision and widens to `--width` only if the two disagree; acknowledgements are never searched.
+
 ## Profiling (T10)
 
 With `AOG_PROFILE_DIR` set, every agent also appends each episode's summary and full result to `episodes.jsonl` and writes what it saw and said to `transcripts/<episode id>.json`; the summary's `stopped` says why the agent's loop ended if the episode did not end by itself (turn limit, context full, no tool calls, refusal).

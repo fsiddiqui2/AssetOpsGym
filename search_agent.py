@@ -54,6 +54,9 @@ DEFAULT_LIMIT = 60  # turns, as the tool loop
 class Gate(StrEnum):
     DECISIONS = "decisions"
     ALWAYS = "always"
+    # decisions, but one extra sample first; the rest of the
+    # width only if the two disagree
+    ADAPTIVE = "adaptive"
 
 
 class Select(StrEnum):
@@ -119,9 +122,18 @@ def propose(llm: OpenAI, model: str, messages: list, tools: list,
                      False, prof, turn)
     if search.width == 1 or not decides(greedy[0]):
         return greedy
+    first = 1
+    if search.gate is Gate.ADAPTIVE:
+        greedy += fan_out(llm, model, messages, tools,
+                          search.temperature, 1, 1, False,
+                          prof, turn)
+        if search.width == 2 or distinct(greedy) == 1:
+            return greedy
+        first = 2
     return greedy + fan_out(llm, model, messages, tools,
-                            search.temperature, search.width - 1,
-                            1, search.parallel, prof, turn)
+                            search.temperature,
+                            search.width - first, first,
+                            search.parallel, prof, turn)
 
 
 def choose(llm: OpenAI, model: str, messages: list, tools: list,

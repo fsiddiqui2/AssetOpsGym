@@ -40,6 +40,10 @@ READS = frozenset({
     "measured_sensors", "stream_extent", "history",
     "latest_reading", "sensor_stats", "sensor_coverage",
     "list_workorders", "get_workorder", "get_failure_codes"})
+# Decisions not worth a second candidate: cheap and changing
+# nothing that matters (an acknowledgement costs 0.005). The
+# smoke run spent 7 of its 8 searches on these.
+CHEAP = frozenset({"acknowledge_alert"})
 JUDGE_TOKENS = 512  # room for a short rationale or a <think>
 MAX_REASON_CHARS = 600  # of each candidate's prose, for the judge
 JUDGE = """{k} engineers on your shift each proposed the next \
@@ -85,8 +89,9 @@ def candidate(message) -> Candidate:
 
 
 def decides(c: Candidate) -> bool:
-    """True if any of its calls changes the world."""
-    return any(x.name not in READS for x in c.calls)
+    """True if any of its calls changes the world in a way
+    worth searching."""
+    return any(x.name not in READS | CHEAP for x in c.calls)
 
 
 def key(c: Candidate) -> tuple:

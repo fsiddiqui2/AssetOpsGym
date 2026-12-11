@@ -101,7 +101,7 @@ def run(model, search, turns=10):
 def test_reads_are_declared_tools():
     root = Path(S.__file__).resolve().parent
     declared = set(load_manifest(root / "openenv.yaml").tools)
-    assert V.READS <= declared
+    assert V.READS | V.CHEAP <= declared
     assert "advance_time" in declared - V.READS
 
 
@@ -199,3 +199,30 @@ def test_parse_choice():
     assert V.parse_choice("3", 4) == 2
     assert V.parse_choice("Step 9, no: 2", 4) == 1
     assert V.parse_choice("<think>1</think>none", 4) is None
+
+
+ACK = ("acknowledge_alert", {"alert_id": "a1"})
+
+
+def test_an_acknowledgement_is_not_searched():
+    m = Model(lambda turn, temp, k: [ACK, DONE][turn])
+    run(m, S.Search(width=4))
+    # ack: 1 request; finish: greedy + 3 samples
+    assert [r["temperature"] for r in m.sent] == [0, 0] + [.7] * 3
+
+
+def test_adaptive_widens_only_on_disagreement():
+    agree = Model(lambda turn, temp, k: DONE)
+    run(agree, S.Search(width=4, gate=S.Gate.ADAPTIVE))
+    # greedy + one sample, they agree: no widening, no judge
+    assert [r["temperature"] for r in agree.sent] == [0, .7]
+
+    def script(turn, temp, k):
+        return DONE if turn == 1 else [FLOW, LEAK, LEAK, LEAK][k]
+    split = Model(script)
+    env, out = run(split, S.Search(width=4, gate=S.Gate.ADAPTIVE,
+                                   select=S.Select.VOTE))
+    temps = [r["temperature"] for r in split.sent]
+    assert temps[:4] == [0, .7, .7, .7]  # widened to 4
+    assert env.calls[0] == (LEAK[0], LEAK[1])
+    assert out["agent"] == "search_k4_adaptive_vote_t0.7"

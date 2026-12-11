@@ -3,13 +3,25 @@
 #   infra/gcp.sh up spot|ondemand  create it (~10 min first boot)
 #   infra/gcp.sh tunnel            vLLM API on localhost:8001
 #   infra/gcp.sh ssh [--command CMD] | stop | start | down
+# GPU=a100 (A100 40 GB) instead of the L4, on every subcommand;
+# MODEL picks the served model (serve.sh's default otherwise).
 # No external IP (Columbia's org policy forbids them): SSH via
 # IAP, internet via Cloud NAT. Powers off after 60 idle min.
 set -euo pipefail
 cd "$(dirname "$0")"
-VM=aog-l4
-ZONES="us-central1-a us-central1-b us-central1-c
-       us-east1-b us-east1-c us-east1-d"
+GPU=${GPU:-l4}
+VM=aog-$GPU
+case $GPU in
+  l4) MACHINE=g2-standard-4
+      ACCEL=--accelerator=type=nvidia-l4,count=1
+      ZONES="us-central1-a us-central1-b us-central1-c
+             us-east1-b us-east1-c us-east1-d" ;;
+  # a2 machine types come with their GPU attached
+  a100) MACHINE=a2-highgpu-1g; ACCEL=
+        ZONES="us-central1-a us-central1-b us-central1-c
+               us-central1-f us-east1-b us-west1-b" ;;
+  *) echo "GPU=l4|a100"; exit 1 ;;
+esac
 
 zone() {
   gcloud compute instances list --filter="name=$VM" \
@@ -50,17 +62,16 @@ up() {
     nat "${z%-*}"
     # shellcheck disable=SC2086
     gcloud compute instances create $VM --zone="$z" \
-      --machine-type=g2-standard-4 --no-address \
-      --accelerator=type=nvidia-l4,count=1 $sched \
+      --machine-type=$MACHINE --no-address $ACCEL $sched \
       --maintenance-policy=TERMINATE \
       --image-project=deeplearning-platform-release \
       --image-family=common-cu129-ubuntu-2204-nvidia-580 \
       --boot-disk-size=100GB \
-      --metadata=install-nvidia-driver=True \
+      --metadata=install-nvidia-driver=True${MODEL:+,model=$MODEL} \
       --metadata-from-file=startup-script=vm-startup.sh,serve-sh=serve.sh \
       && return
   done
-  echo "no L4 capacity in: $ZONES"; exit 1
+  echo "no $GPU capacity in: $ZONES"; exit 1
 }
 
 down() {

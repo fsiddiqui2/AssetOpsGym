@@ -4,11 +4,15 @@ md=http://metadata.google.internal/computeMetadata/v1
 curl -sfH Metadata-Flavor:Google \
   $md/instance/attributes/serve-sh > /opt/serve.sh
 chmod +x /opt/serve.sh
+# the model gcp.sh was given (MODEL), or serve.sh's default
+model=$(curl -sfH Metadata-Flavor:Google \
+  $md/instance/attributes/model)
 # flashinfer JIT-compiles its kernels; the image has no g++
 command -v g++ >/dev/null || apt-get install -y -qq \
   -o DPkg::Lock::Timeout=600 g++
 # retries until the first-boot driver install has finished
 systemd-run --unit=vllm --setenv=HOME=/root \
+  ${model:+--setenv=MODEL=$model} \
   -p Restart=on-failure -p RestartSec=30 /opt/serve.sh
 # power off after 60 min with GPU < 5% and no ssh session
 systemd-run --unit=idle-off bash -c '

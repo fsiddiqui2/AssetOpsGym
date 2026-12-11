@@ -22,7 +22,13 @@ if [ -n "${GPU_LOG:-}" ]; then
     done >> "$GPU_LOG" ) &
   trap "kill $! 2>/dev/null" EXIT
 fi
-# hermes = Qwen2.5's tool-call format; the agent needs it
+# Qwen3 thinks before every answer unless told not to
+THINK=()
+case $MODEL in *Qwen3*) THINK=(--default-chat-template-kwargs
+  '{"enable_thinking": false}') ;; esac
+# hermes = Qwen2.5's and Qwen3's tool-call format; the agent
+# needs it
 $RUN vllm serve \
   "$MODEL" --port 8001 --max-model-len 32768 \
-  --enable-auto-tool-choice --tool-call-parser hermes "$@"
+  --enable-auto-tool-choice --tool-call-parser hermes \
+  "${THINK[@]}" "$@"
