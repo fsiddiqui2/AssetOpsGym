@@ -11,7 +11,10 @@ model=$(curl -sfH Metadata-Flavor:Google \
 command -v g++ >/dev/null || apt-get install -y -qq \
   -o DPkg::Lock::Timeout=600 g++
 # retries until the first-boot driver install has finished
+# FlashInfer's JIT sampler does not compile against this image's
+# CUDA (as on Insomnia); vLLM's own sampler gives the same output
 systemd-run --unit=vllm --setenv=HOME=/root \
+  --setenv=VLLM_USE_FLASHINFER_SAMPLER=0 \
   ${model:+--setenv=MODEL=$model} \
   -p Restart=on-failure -p RestartSec=30 /opt/serve.sh
 # power off after 60 min with GPU < 5% and no ssh session
