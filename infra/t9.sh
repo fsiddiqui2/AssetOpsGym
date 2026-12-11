@@ -51,7 +51,7 @@ for agent in $AGENTS; do
     --model "$MODEL" --envs "$ENVS" --episodes "$N" \
     --variant "${VARIANTS[@]}" --seed0 "$SEED0" \
     --vllm-metrics "${OPENAI_BASE_URL%/v1}/metrics" \
-    "${extra[@]}" > "$OUT/$agent.log" 2>&1 ||
+    ${extra[@]+"${extra[@]}"} > "$OUT/$agent.log" 2>&1 ||
     echo "$(date) $agent failed, see $OUT/$agent.log" |
       tee -a "$OUT/progress.txt"
 done
