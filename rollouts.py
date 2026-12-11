@@ -46,10 +46,13 @@ AGENTS = {"tool_loop": "assetopsgym.agent",
           "claude_plan_execute": "assetopsgym.claude_plan_execute",
           "search": "assetopsgym.search_agent",
           "memory": "assetopsgym.memory_agent",
-          "reflect": "assetopsgym.reflect_agent"}
+          "reflect": "assetopsgym.reflect_agent",
+          "rule_check": "assetopsgym.rule_check_agent",
+          "daily": "assetopsgym.daily_agent"}
 # agents with settings of their own: each module has add_args,
 # from_args (-> a config with .label) and run_episode(config=)
-CONFIGURABLE = ("search", "memory", "reflect")
+CONFIGURABLE = ("search", "memory", "reflect", "rule_check",
+                "daily")
 
 
 @dataclass(frozen=True, slots=True)
