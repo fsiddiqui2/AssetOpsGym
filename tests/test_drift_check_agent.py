@@ -127,3 +127,15 @@ def test_projection():
     _, days, urgent = D.projection("CH-CWFLOW", [2, 2.5, 3, 3.3],
                                    24, 20)
     assert days > 20 and not urgent  # 0.43 sd/day, 8.7 sd to go
+
+
+def test_a_dead_history_feed_fails_the_episode():
+    class Dead(Env):
+        def step(self, action):
+            if action.tool_name == "history":
+                self.calls.append(("history", action.arguments))
+                return self._obs({"error": "connection refused"})
+            return super().step(action)
+    with pytest.raises(RuntimeError, match="history failed"):
+        D.run_episode(Dead(), None, "m", "v", 50,
+                      config=D.DriftCheck(decide="rule"))

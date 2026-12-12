@@ -147,8 +147,15 @@ def readings(env, prof: Profiler, site: str, asset: str,
             "start": _iso(t), "end": _iso(stop),
             "sensors": [n for n, _, _ in WATCH] + [RUN],
             "limit": HISTORY_LIMIT})
-        data = (tool_data(step.observation)
-                if step.observation.error is None else None)
+        if step.observation.error is not None:
+            # a dead sensor feed must not read as a healthy chiller:
+            # fail the episode (rollouts records it) rather than
+            # score a run that never saw the sensors
+            raise RuntimeError(
+                f"history failed: {step.observation.error}")
+        data = tool_data(step.observation)
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(f"history failed: {data['error']}")
         rows = data.get("observations", []) if isinstance(
             data, dict) else []
         for r in rows:
