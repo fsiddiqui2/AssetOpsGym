@@ -3,7 +3,7 @@
 # Insomnia GPU node. Extra args go to `vllm serve`
 # (e.g. --enable-prefix-caching).
 set -euo pipefail
-VLLM=0.33.0
+VLLM=${VLLM:-0.33.0}
 MODEL=${MODEL:-Qwen/Qwen2.5-3B-Instruct}
 # how vLLM is run: its PyPI build, unless the host needs another
 # (insomnia.sbatch sets VLLM_RUN)

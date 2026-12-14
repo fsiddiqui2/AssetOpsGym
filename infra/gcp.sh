@@ -1,15 +1,31 @@
 #!/usr/bin/env bash
-# One L4 VM serving vLLM, in your current gcloud project.
+# One GPU VM serving vLLM, in your current gcloud project.
 #   infra/gcp.sh up spot|ondemand  create it (~10 min first boot)
 #   infra/gcp.sh tunnel            vLLM API on localhost:8001
 #   infra/gcp.sh ssh [--command CMD] | stop | start | down
+#   infra/gcp.sh serve             restart vLLM, new settings
 # No external IP (Columbia's org policy forbids them): SSH via
 # IAP, internet via Cloud NAT. Powers off after 60 idle min.
+# An L4 unless told otherwise (one A100 40 GB:
+# MACHINE=a2-highgpu-1g ACCEL=nvidia-tesla-a100). SERVE_ENV is
+# a file of KEY=value lines for serve.sh (MODEL, VLLM,
+# VLLM_API_KEY, GPU_LOG); SERVE_ARGS a file with one
+# `vllm serve` argument per line. MAX_RUN (e.g. 24h) stops the
+# VM that long after each start, whatever it is doing.
 set -euo pipefail
+SERVE_ENV=${SERVE_ENV:+$(realpath "$SERVE_ENV")}
+SERVE_ARGS=${SERVE_ARGS:+$(realpath "$SERVE_ARGS")}
 cd "$(dirname "$0")"
-VM=aog-l4
-ZONES="us-central1-a us-central1-b us-central1-c
-       us-east1-b us-east1-c us-east1-d"
+VM=${VM:-aog-l4}
+MACHINE=${MACHINE:-g2-standard-4}
+ACCEL=${ACCEL:-nvidia-l4}
+MAX_RUN=${MAX_RUN:-}
+ZONES=${ZONES:-us-central1-a us-central1-b us-central1-c
+       us-east1-b us-east1-c us-east1-d}
+# the files the VM's startup script reads from its metadata
+FILES=startup-script=vm-startup.sh,serve-sh=serve.sh
+FILES+=${SERVE_ENV:+,serve-env=$SERVE_ENV}
+FILES+=${SERVE_ARGS:+,serve-args=$SERVE_ARGS}
 
 zone() {
   gcloud compute instances list --filter="name=$VM" \
@@ -50,17 +66,18 @@ up() {
     nat "${z%-*}"
     # shellcheck disable=SC2086
     gcloud compute instances create $VM --zone="$z" \
-      --machine-type=g2-standard-4 --no-address \
-      --accelerator=type=nvidia-l4,count=1 $sched \
+      --machine-type="$MACHINE" --no-address \
+      --accelerator=type="$ACCEL",count=1 $sched \
+      ${MAX_RUN:+--max-run-duration=$MAX_RUN} \
       --maintenance-policy=TERMINATE \
       --image-project=deeplearning-platform-release \
       --image-family=common-cu129-ubuntu-2204-nvidia-580 \
       --boot-disk-size=100GB \
       --metadata=install-nvidia-driver=True \
-      --metadata-from-file=startup-script=vm-startup.sh,serve-sh=serve.sh \
+      --metadata-from-file="$FILES" \
       && return
   done
-  echo "no L4 capacity in: $ZONES"; exit 1
+  echo "no $ACCEL capacity in: $ZONES"; exit 1
 }
 
 down() {
@@ -81,8 +98,14 @@ case ${1:-} in
          --tunnel-through-iap "$@" ;;
   tunnel) gcloud compute start-iap-tunnel $VM 8001 \
             --local-host-port=localhost:8001 --zone="$(zone)" ;;
+  serve)
+    gcloud compute instances add-metadata $VM \
+      --zone="$(zone)" --metadata-from-file="$FILES"
+    gcloud compute ssh $VM --zone="$(zone)" \
+      --tunnel-through-iap \
+      --command "sudo google_metadata_script_runner startup" ;;
   stop|start) gcloud compute instances "$1" $VM \
                 --zone="$(zone)" ;;
   down) down ;;
-  *) sed -n 2,7p gcp.sh; exit 1 ;;
+  *) sed -n 2,14p gcp.sh; exit 1 ;;
 esac

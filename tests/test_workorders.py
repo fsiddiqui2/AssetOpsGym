@@ -41,6 +41,23 @@ def test_noshow_reschedules_the_arrival():
     assert dispatches(sim) == 0
 
 
+def test_an_edit_keeps_the_noshow_delay():
+    sim = sim_with(noshow=1.0)
+    wo = sim.file_wo("CH-SENSOR", priority=1)
+    sim.advance(24)  # approved, and missed once
+    assert wo.noshows == 1
+    due = wo.arrive_at
+    assert due > sim.now
+    sim.defer(wo.wonum, 2)
+    assert wo.arrive_at - due == timedelta(hours=2)
+    sim.assign_technician(wo.wonum, wo.tech)
+    assert wo.arrive_at - due == timedelta(hours=2)
+    sim.update_workorder(wo.wonum, "MAIN", priority=2)
+    assert wo.arrive_at - due == timedelta(hours=2 + 12 - 4)
+    sim.advance(1)  # no second try a day early
+    assert wo.noshows == 1
+
+
 def test_update_stales_the_old_arrival():
     sim = sim_with(noshow=0.0)
     wo = sim.file_wo("CH-SENSOR", priority=5)

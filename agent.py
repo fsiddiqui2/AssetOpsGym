@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 
 from openai import BadRequestError, OpenAI
@@ -35,6 +36,42 @@ NUDGE = "Keep going: use the tools, advance time, or call finish."
 GUIDE = ("Work like an engineer on shift: check the data, decide how far to advance time, and act on evidence. "
          "Tool results longer than a few thousand characters are cut off, so prefer sensor_stats over a time "
          "window, and pass sensors and a small limit to history.")
+# the agent's own cap, which the gym does not know: said once
+# in every agent's prompt, in its own unit
+BUDGET = ("You have {limit} {unit} for the whole shift; when "
+          "they run out the shift ends as if you had called "
+          "finish. Pace advance_time so they cover all of it.")
+TURNS = ("turns (each reply of yours is one turn, reads "
+         "included, however many tools it calls)")
+
+
+def guide(limit: int, unit: str) -> str:
+    """GUIDE plus the agent's budget."""
+    return GUIDE + " " + BUDGET.format(limit=limit, unit=unit)
+
+
+def hours_between(start: str, end: str) -> float:
+    """Simulated hours from one ISO time to another."""
+    span = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+    return span.total_seconds() / 3600
+
+
+def budget_left(turns: int, hours: float) -> str:
+    """turns_left plus the shift's remaining hours and the
+    pace that still covers them."""
+    pace = f": {hours / turns:.0f} h a turn" if turns else ""
+    return (f"\n[turns left: {turns}, shift hours left: "
+            f"{hours:g}{pace} to reach the end]")
+
+
+REPEAT = ("\n[the same call as before: time is frozen, so "
+          "the answer is the same; advance_time moves it]")
+
+
+def turns_left(n: int) -> str:
+    """Ends each tool result. The conversation only grows, so
+    the server's prefix cache still holds."""
+    return f"\n[turns left: {n}]"
 
 
 def tool_data(obs):
@@ -90,9 +127,12 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None, max_turns: in
     tools = [{"type": "function", "function": {"name": t.name, "description": t.description[:1000],
                                                "parameters": t.input_schema or {"type": "object", "properties": {}}}}
              for t in env.list_tools()]
-    messages = [{"role": "system", "content": meta["instruction"] + "\n\n" + GUIDE},
+    messages = [{"role": "system", "content": meta["instruction"] + "\n\n"
+                 + guide(max_turns, TURNS)},
                 {"role": "user", "content": "Your shift starts now."}]
     nudges, step = 0, None
+    hours = hours_between(meta["sim_time"], meta["shift_end"])
+    asked: set[tuple[str, str]] = set()  # since time last moved
     prof.meta["stopped"] = "turn limit"  # unless something else does
     for turn in range(max_turns):
         with prof.span("llm.chat", turn=turn, messages=len(messages)) as sp:
@@ -123,7 +163,16 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None, max_turns: in
             except ValueError:
                 args = {}
             step = call_tool(env, prof, tc.function.name, args)
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text(step.observation)})
+            call = (tc.function.name, tc.function.arguments)
+            again = REPEAT if call in asked else ""
+            asked.add(call)
+            if tc.function.name == "advance_time":
+                hours -= _sim_hours(step.observation)
+                asked.clear()
+            messages.append({
+                "role": "tool", "tool_call_id": tc.id,
+                "content": tool_text(step.observation) + again
+                + budget_left(max_turns - turn - 1, hours)})
             if step.done:
                 break
         if step is not None and step.done:
@@ -145,6 +194,11 @@ def report(step, prof: Profiler, model: str, agent: str,
                         variant=result.get("variant"), model=model, score=step.reward,
                         end_reason=result.get("end_reason"),
                         episode_id=prof.episode_id,
+                        # each KPI and score term is its own
+                        # column in the sinks
+                        kpis=result.get("kpis"),
+                        event_terms=result.get("event_terms"),
+                        event_score=result.get("event_score"),
                         server=(result.get("profile") or {}).get("derived"))
     d = profile["derived"]
     summary = {

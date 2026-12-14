@@ -97,6 +97,8 @@ def test_rounds_carry_the_clock_and_notes_until_done():
     plans = [p for p in model.prompts
              if p.startswith("You are a planning assistant")]
     assert "It is now day 0." in plans[0]
+    assert "You have 10 decision rounds" in plans[0]
+    assert "Decision round 2 of 10." in plans[1]
     assert "previous round: none yet." in plans[0]
     assert "It is now day 1." in plans[1]
     assert "previous round: note 4" in plans[1]
