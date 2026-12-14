@@ -22,6 +22,19 @@ if [ -n "${GPU_LOG:-}" ]; then
     done >> "$GPU_LOG" ) &
   trap "kill $! 2>/dev/null" EXIT
 fi
+# An fp8 KV cache (--kv-cache-dtype fp8) makes FlashInfer
+# compile a kernel at start. In the PyPI build nvcc is newer
+# than the CUDA headers, which FlashInfer's check refuses, and
+# there is no libcudart.so to link against, only its .so.13.
+if [ -z "${VLLM_RUN:-}" ]; then
+  cuda=$($RUN python -c "import nvidia
+print(list(nvidia.__path__)[0] + '/cu13/lib')")
+  mkdir -p "$HOME/.cache/aog-cuda"
+  ln -sf "$(ls "$cuda"/libcudart.so.* | head -1)" \
+    "$HOME/.cache/aog-cuda/libcudart.so"
+  export LIBRARY_PATH=$HOME/.cache/aog-cuda
+  export NVCC_APPEND_FLAGS=-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK
+fi
 # hermes = Qwen2.5's tool-call format; the agent needs it
 $RUN vllm serve \
   "$MODEL" --port 8001 --max-model-len 32768 \
