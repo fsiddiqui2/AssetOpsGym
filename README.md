@@ -180,4 +180,4 @@ Each line names its owner task on the team board.
 - **Wall-clock audit (T4).** The gym writes work orders itself, in simulated time. Of the AssetOpsBench tools it exposes, only `latest_reading` (age) reads the real clock, and the gym rewrites it to simulated time. The other clock readers in the WO server (KPIs, calendar) are deliberately not exposed; its writes are hidden by `AOB_READONLY=1`.
 - **No Docker image yet.** It needs CouchDB and AssetOpsBench beside the gym (T11).
 - **The agent keeps the whole conversation**, so prompt tokens grow quadratically with turns (T9). The profile's `llm.chat` spans carry `messages` and `prompt_tokens` per turn, so the curve is in the data.
-- **No "before" number yet.** Last year's Plan-Execute profiling run is the baseline the report compares against; it has not been re-run on this gym (T10).
+- **The Plan-Execute baseline is profiled on this gym** (T10_RESULTS.md): 578 s and 221 LLM calls per episode, 96% of it LLM time, 24 rollouts/h on one RTX 4090; the T10 tables compare every agent against it.
