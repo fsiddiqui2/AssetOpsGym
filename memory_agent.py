@@ -140,7 +140,7 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None,
     meta = begin(env, prof, variant, seed)
     prof.meta["config"] = asdict(config)
     tools = tool_specs(env)
-    messages = first_messages(meta)
+    messages = first_messages(meta, max_turns)
     notes, folded_upto, log = "", 0, []
 
     def decide(turn: int):
@@ -158,7 +158,7 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None,
         return chat(llm, model, sent, tools, prof, "llm.chat",
                     turn)
 
-    step = drive(env, prof, messages, max_turns, decide)
+    step = drive(env, prof, messages, max_turns, decide, meta)
     return report(step, prof, model, config.label, messages + log)
 
 

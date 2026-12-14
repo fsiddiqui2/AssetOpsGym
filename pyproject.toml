@@ -10,7 +10,10 @@ requires-python = ">=3.12"
 dependencies = [
     "openenv>=0.10.0",
     "fastmcp>=2.14.5",
-    "mcp>=1.26.0",
+    # below 2, as AssetOpsBench: the plan-execute agents run in
+    # its environment with the gym on top, and mcp 2 there
+    # breaks its openai-agents import
+    "mcp>=1.26.0,<2",
     "fastapi>=0.115.0",
     "pydantic>=2.0.0",
     "uvicorn>=0.24.0",

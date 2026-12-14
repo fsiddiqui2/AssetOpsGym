@@ -424,7 +424,8 @@ def _assign(crew: tuple[Technician, ...],
 def _schedule(crew: tuple[Technician, ...], wo: WorkOrder) -> None:
     """(Re)compute the arrival time and SLA target from the approval time
     and priority. The technician is picked once, at approval; a priority
-    change keeps them."""
+    change keeps them. No-shows so far still delay the arrival;
+    the target stays (report._avoidable_breach excuses them)."""
     if wo.tech is None:
         tech, extra = _assign(crew, wo)
         wo.tech = tech.id
@@ -433,7 +434,8 @@ def _schedule(crew: tuple[Technician, ...], wo: WorkOrder) -> None:
         extra = tech.travel_h + (0 if tech.can(wo.code)
                                  else CONTRACTOR_DELAY_H)
     response = (RESPONSE_HOURS[wo.priority] + extra + wo.defer_h
-                + (0 if wo.emergency else wo.jitter_h))
+                + (0 if wo.emergency else wo.jitter_h)
+                + NOSHOW_DELAY_H * wo.noshows)
     wo.arrive_at = wo.approve_at + timedelta(hours=response)
     wo.target_arrive = wo.approve_at + timedelta(
         hours=RESPONSE_HOURS[wo.priority] + tech.travel_h

@@ -73,6 +73,8 @@ def test_tool_results_go_back_in_one_message_per_turn():
     assert out["score"] == 0.5 and out["agent"] == ca.NAME
     first, second, third = model.sent
     assert first.system.startswith("Keep the chiller running.")
+    assert "You have 10 turns" in first.system
+    assert third.system == second.system == first.system
     assert [t["name"] for t in first.tools] == ["advance_time",
                                                 "finish"]
     assert first.tools[1]["input_schema"]["type"] == "object"
@@ -82,6 +84,7 @@ def test_tool_results_go_back_in_one_message_per_turn():
     back = second.messages[2]["content"]
     assert [b["tool_use_id"] for b in back] == ["tu1", "tu2"]
     assert not back[0]["is_error"]
+    assert back[1]["content"].endswith("[turns left: 9]")
     assert third.messages[-1] == {"role": "user",
                                   "content": ca.NUDGE}
     d = out["profile"]["derived"]

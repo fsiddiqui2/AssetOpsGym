@@ -75,7 +75,9 @@ class Env:
     def reset(self, variant, seed):
         return NS(observation=NS(metadata={
             "instruction": "Keep the chiller running.",
-            "episode_id": "ep", "seed": 7}))
+            "episode_id": "ep", "seed": 7,
+            "sim_time": "2026-06-01T00:00:00",
+            "shift_end": "2026-06-04T00:00:00"}))
 
     def list_tools(self):
         return [NS(name=n, description="", input_schema=None)

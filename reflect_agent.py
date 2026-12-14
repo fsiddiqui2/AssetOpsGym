@@ -99,7 +99,7 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None,
     meta = begin(env, prof, variant, seed)
     prof.meta["config"] = asdict(config)
     tools = tool_specs(env)
-    messages = first_messages(meta)
+    messages = first_messages(meta, max_turns)
 
     def decide(turn: int):
         with prof.span("reflect.decide", turn=turn) as sp:
@@ -111,7 +111,7 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None,
             sp.set(critiques=used, changed=changed)
         return msg
 
-    step = drive(env, prof, messages, max_turns, decide)
+    step = drive(env, prof, messages, max_turns, decide, meta)
     return report(step, prof, model, config.label, messages)
 
 

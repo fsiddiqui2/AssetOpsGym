@@ -49,7 +49,7 @@ for agent in $AGENTS; do
   echo "$(date) $agent: $N episodes" | tee -a "$OUT/progress.txt"
   uv run python -m assetopsgym.rollouts --agent "$name" \
     --model "$MODEL" --envs "$ENVS" --episodes "$N" \
-    --variant "${VARIANTS[@]}" --seed0 "$SEED0" \
+    --variant "${VARIANTS[@]}" --seed0 "$SEED0" --tag baseline \
     --vllm-metrics "${OPENAI_BASE_URL%/v1}/metrics" \
     ${extra[@]+"${extra[@]}"} > "$OUT/$agent.log" 2>&1 ||
     echo "$(date) $agent failed, see $OUT/$agent.log" |

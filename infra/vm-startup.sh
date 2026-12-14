@@ -1,22 +1,28 @@
 #!/bin/bash
 # GCE startup script: runs as root on every boot.
 md=http://metadata.google.internal/computeMetadata/v1
-curl -sfH Metadata-Flavor:Google \
-  $md/instance/attributes/serve-sh > /opt/serve.sh
+attr() {
+  curl -sfH Metadata-Flavor:Google \
+    "$md/instance/attributes/$1"
+}
+attr serve-sh > /opt/serve.sh
 chmod +x /opt/serve.sh
-# the model gcp.sh was given (MODEL), or serve.sh's default
-model=$(curl -sfH Metadata-Flavor:Google \
-  $md/instance/attributes/model)
+# serve-env: KEY=value lines for serve.sh; serve-args: one
+# `vllm serve` argument per line. Both may be absent.
+attr serve-env > /opt/serve.env || : > /opt/serve.env
+mapfile -t args < <(attr serve-args)
 # flashinfer JIT-compiles its kernels; the image has no g++
 command -v g++ >/dev/null || apt-get install -y -qq \
   -o DPkg::Lock::Timeout=600 g++
-# retries until the first-boot driver install has finished
-# FlashInfer's JIT sampler does not compile against this image's
-# CUDA (as on Insomnia); vLLM's own sampler gives the same output
+# retries until the first-boot driver install has finished;
+# run again (gcp.sh serve), it replaces the running server
+systemctl stop vllm 2>/dev/null
+systemctl reset-failed vllm 2>/dev/null
 systemd-run --unit=vllm --setenv=HOME=/root \
-  --setenv=VLLM_USE_FLASHINFER_SAMPLER=0 \
-  ${model:+--setenv=MODEL=$model} \
-  -p Restart=on-failure -p RestartSec=30 /opt/serve.sh
+  -p EnvironmentFile=/opt/serve.env \
+  -p Restart=on-failure -p RestartSec=30 \
+  /opt/serve.sh "${args[@]}"
+systemctl is-active -q idle-off && exit 0
 # power off after 60 min with GPU < 5% and no ssh session
 systemd-run --unit=idle-off bash -c '
 idle=0
