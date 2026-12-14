@@ -87,6 +87,8 @@ OPENAI_BASE_URL=https://api.tokenrouter.com/v1 OPENAI_API_KEY=... \
   uv run python -m assetopsgym.agent --variant refleak_mid
 mise run plan-execute -- --variant refleak_mid --model Qwen/Qwen2.5-3B-Instruct   # AssetOpsBench's Plan-Execute agent
 mise run claude-agent -- --variant rl_fast.base   # either agent on Claude: claude-agent, claude-plan-execute
+mise run search-agent -- --variant rl_masked_by_blips.base --model Qwen/Qwen2.5-7B-Instruct --width 4   # parallel best-of-K search
+uv run python -m assetopsgym.memory_agent --model ... --window 8    # or reflect_agent --rounds 1; rollouts.py --agent memory|reflect
 infra/serve.sh                                 # vLLM on :8001 (GPU box); agent: OPENAI_BASE_URL=http://localhost:8001/v1
 infra/mlx.sh                                   # or Qwen3-8B 4-bit on :8001 on an Apple-silicon laptop; --model mlx-community/Qwen3-8B-4bit
 uv run openenv validate . --level static       # manifest check
@@ -103,6 +105,19 @@ with AssetOpsGymEnv(base_url="http://localhost:8000").sync() as env:
 
 Rewards only flow through `step()`, which is OpenEnv's simulation path. `list_tools`/`call_tool` on the client use the direct `/mcp` route: same tools, no reward.
 
+## Eval runs (T9)
+
+`infra/t9.sh` runs each agent (`AGENTS`, default tool loop, memory, and search at K=4 both adaptive and fixed) on every suite base variant × 3 test seeds (2000–2002), the full 60 days, against the model on :8001, then writes `runs/t9/table.md`: mean score ± 95% t-interval per agent and scenario, the do-nothing, threshold and oracle policies on the same seeds as reference rows, and how each agent ran (simulated days it drove itself before its loop stopped, why it stopped, tokens and LLM seconds per episode). `uv run python -m assetopsgym.eval_table <episodes.jsonl>...` rebuilds the table from any runs.
+
+```bash
+GPU=a100 MODEL=Qwen/Qwen3-8B infra/gcp.sh up spot   # serve.sh turns Qwen3's thinking off
+GPU=a100 infra/gcp.sh tunnel                        # in its own tab
+MAX_CONCURRENT_ENVS=8 uv run server                 # in its own tab
+infra/t9.sh                                         # ENVS=8 SEEDS=3 by default
+```
+
+The search agent's `--gate adaptive` samples one extra candidate on a decision and widens to `--width` only if the two disagree; acknowledgements are never searched.
+
 ## Profiling (T10)
 
 With `AOG_PROFILE_DIR` set, every agent also appends each episode's summary and full result to `episodes.jsonl` and writes what it saw and said to `transcripts/<episode id>.json`; the summary's `stopped` says why the agent's loop ended if the episode did not end by itself (turn limit, context full, no tool calls, refusal).
@@ -116,6 +131,12 @@ uv sync --extra profile                             # wandb
 ```
 
 Add a stage with `with env.prof.span("sim.something", rows=n): ...`; names are dotted and the first segment groups them (`env`, `tool`, `sim`, `couch`, `mcp`, `llm`, `client`). `profiling.GPUSampler` polls nvidia-smi for utilization and memory when the runner is on the serving host. When the model is served elsewhere, `infra/serve.sh` with `GPU_LOG` set writes a line a second there, and `rollouts.py --gpu-log <copy of it>` folds the lines inside the batch's time window into the batch (the two clocks must agree). `--vllm-metrics <server>/metrics` adds what vLLM itself did during the batch: queue, prompt-reading and generation time, time to first token, and prefix-cache use. For the inference side, run the vLLM server under `nsys profile -t cuda,nvtx -o vllm` and read the PyTorch Profiler trace vLLM writes when started with `VLLM_TORCH_PROFILER_DIR`; W&B's system metrics cover GPU utilization when the run lives on the GPU host.
+
+`profile_report.py` folds any run directories into the T10 tables: time per episode (LLM vs environment, and inside it the simulator, CouchDB and AssetOpsBench calls), tokens and turns per episode, latency per stage (p50/p95), and per batch the vLLM queue/prefill/decode split, prefix-cache hit rate and, with `--gpu-log`, GPU utilisation and peak memory:
+
+```bash
+uv run python -m assetopsgym.profile_report runs/t9_exp1 runs/t9_exp2 --gpu-log runs/gpu.log
+```
 
 ## Layout
 
@@ -141,6 +162,9 @@ Add a stage with `with env.prof.span("sim.something", rows=n): ...`; names are d
 | `rollouts.py` | runs many episodes at once for any agent (`--envs` sessions, `--episodes`, seeds from `--seed0`, a required `--tag`, `baseline` or `optimized`) and reports rollouts per hour and per GPU-hour; with `WANDB_PROJECT` set the batch is one W&B run with that tag (plus `--tags`) and a config of agent, model, envs, episodes, variants, seed0, limit and the model server's side (`--serving` for its flags as free text, `--gpu`, `--server`, `--context`), and with `AOG_PROFILE_DIR` set that directory is uploaded to the run as an artifact; the server needs `MAX_CONCURRENT_ENVS` ≥ `--envs` |
 | `baselines.py`, `tests/` | reference policies, anchors, integration tests |
 | `agent.py` | zero-shot agent over any OpenAI-compatible endpoint (TokenRouter, vLLM): a tool-calling loop that keeps the whole conversation. Its prompt states the turn budget (`--max-turns`, default 60) and every tool result ends with the turns left, the shift hours left and the hours a turn that still cover them; an identical read repeated while time stands still is told so. Plan-Execute states its rounds the same way |
+| `search_agent.py`, `verifier.py` | parallel best-of-K search: the tool loop, but a turn that would change the world (`--gate decisions`, the default) or every turn (`--gate always`) samples `--width` candidates concurrently at `--temperature`, and one is picked by the same model as judge (`--select judge`) or by majority vote (`--select vote`). Only the picked step reaches `env.step()`; the judge sees only the conversation. Width 1 under the decisions gate is the tool loop. `rollouts.py --agent search` takes the same flags, so episode concurrency × search width can be swept. Profile: `llm.sample`/`llm.judge` per request, `search.decide` per turn (wall) |
+| `memory_agent.py` | bounded memory: the tool loop, but once more than `--window` turns have piled up the oldest are folded into notes (one temperature-0 request, no tools) and the model sees only the notes plus the newest turns. Keeps the prompt from growing every turn and the episode from stopping on a full context |
+| `reflect_agent.py` | sequential reflection: the greedy step, then up to `--rounds` critiques of a world-changing step (check it against the evidence, call the same or better tools); only the final step joins the conversation. `--rounds 0` is the tool loop. With `search_agent.py`, compares spending extra inference in sequence with spending it in parallel |
 | `plan_execute.py` | AssetOpsBench's Plan-Execute agent, zero-shot, one run per decision round: each round plans, executes and ends in `advance_time`; the previous round's answer is carried as notes. Runs in AssetOpsBench's environment (`mise run plan-execute`); its code is unchanged |
 
 ## Known ceilings (deliberate, for the MVP)

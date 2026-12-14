@@ -38,6 +38,7 @@ import queue
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, ContextManager
 
@@ -52,7 +53,17 @@ from assetopsgym.profiling import (RUN_TAGS, GPUSampler, Profiler,
 AGENTS = {"tool_loop": "assetopsgym.agent",
           "plan_execute": "assetopsgym.plan_execute",
           "claude_tool_loop": "assetopsgym.claude_agent",
-          "claude_plan_execute": "assetopsgym.claude_plan_execute"}
+          "claude_plan_execute": "assetopsgym.claude_plan_execute",
+          "search": "assetopsgym.search_agent",
+          "memory": "assetopsgym.memory_agent",
+          "reflect": "assetopsgym.reflect_agent",
+          "rule_check": "assetopsgym.rule_check_agent",
+          "daily": "assetopsgym.daily_agent",
+          "drift_check": "assetopsgym.drift_check_agent"}
+# agents with settings of their own: each module has add_args,
+# from_args (-> a config with .label) and run_episode(config=)
+CONFIGURABLE = ("search", "memory", "reflect", "rule_check",
+                "daily", "drift_check")
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,17 +184,25 @@ def main():
                    help="the model server and its version")
     p.add_argument("--context", type=int, default=None,
                    help="the served model's context, tokens")
+    from assetopsgym import AssetOpsGymEnv
+    for name in CONFIGURABLE:
+        importlib.import_module(AGENTS[name]).add_args(
+            p.add_argument_group(f"--agent {name}"))
     a = p.parse_args()
 
-    from assetopsgym import AssetOpsGymEnv
     mod = importlib.import_module(AGENTS[a.agent])
     if mod.NAME != a.agent:
         raise RuntimeError(f"{AGENTS[a.agent]} is {mod.NAME!r}")
     limit = a.limit or mod.DEFAULT_LIMIT
     llm = mod.make_client()
+    run_episode, label = mod.run_episode, a.agent
+    if a.agent in CONFIGURABLE:
+        config = mod.from_args(a)
+        run_episode = partial(mod.run_episode, config=config)
+        label = config.label
     # before the first episode's profile starts the run untagged
     run = wandb_run(RunConfig(
-        tag=a.tag, tags=tuple(a.tags), agent=a.agent,
+        tag=a.tag, tags=tuple(a.tags), agent=label,
         model=a.model, envs=a.envs, episodes=a.episodes,
         variants=tuple(a.variant), seed0=a.seed0, limit=limit,
         serving=a.serving, gpu=a.gpu, server=a.server,
@@ -194,8 +213,8 @@ def main():
                               message_timeout_s=300).sync()
 
     def run_one(env, job: Job) -> dict:
-        return mod.run_episode(env, llm, a.model, job.variant,
-                               limit, Profiler(), job.seed)
+        return run_episode(env, llm, a.model, job.variant,
+                           limit, Profiler(), job.seed)
 
     key = os.environ.get("OPENAI_API_KEY")
     before = scrape(a.vllm_metrics, key) if a.vllm_metrics else None
@@ -213,7 +232,7 @@ def main():
         seen = {**seen, "gpus": a.gpus}
     work = (vllm_work(before, scrape(a.vllm_metrics, key))
             if a.vllm_metrics else None)
-    batch = asdict(fold(a.agent, a.model, a.envs, done, errors,
+    batch = asdict(fold(label, a.model, a.envs, done, errors,
                         started, wall_s, seen, work))
     if run is not None:
         run.log(flatten({"batch": batch}))
