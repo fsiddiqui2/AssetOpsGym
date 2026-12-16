@@ -15,8 +15,8 @@ An [OpenEnv](https://github.com/openenv/OpenEnv) environment where an LLM agent 
   - condenser flow restriction: condenser water flow
   - refrigerant leak: evaporator approach
   - compressor wear: % loaded vs tonnage
-- **Alerts.** The building management system raises operator alarms (fixed threshold held 2–3 h, late; 7 rules, 2 of them from AssetOpsBench's chiller rules) and analytics alerts (rule metric 3σ above its own last 24 h; about 1.5 a day when healthy, 3.7 with blips; they carry no fault signal). The agent can acknowledge an alert or suppress (shelve) a rule for up to 168 h; shelved alerts are recorded but hidden, so shelving the fault's rule hides its alarm. A scenario can make one rule's transmitter chatter (`chatter_rule`, `chatter_per_day`, `chatter_start_day`, `chatter_end_day`): its reading spikes 15% past the alarm limit on that share of ticks and each spike raises an operator alarm at once, with no hold. `investigate("sensors")` finds the transmitter and a `CH-SENSOR` repair ends the chatter; neither is a false dispatch.
-- **Maintenance.** The planner approves the agent's work orders and a technician comes. Technicians may not show up, and the compressor job waits 48 h for parts. The technician does the work named by the failure code. `investigate(subsystem)` opens an inspection order instead: a visit that repairs nothing, leaves the chiller running, and reports the fault and its failure code only if the fault is in that subsystem and has grown past severity 0.15 (about where its primary sensor has moved 3σ). The work-order documents in CouchDB are a fold over the ledger's events, rewritten after every write and every `advance_time`; AssetOpsBench's WO server reads them.
+- **Alerts.** The building management system raises operator alarms (fixed threshold held 2–3 h, late; 7 rules, 2 of them from AssetOpsBench's chiller rules) and analytics alerts (rule metric 3σ above its own last 24 h; about 1.5 a day when healthy, 3.7 with blips; they carry no fault signal). The agent can acknowledge an alert or suppress (shelve) a rule for up to 168 h; shelved alerts are recorded but hidden, so shelving the fault's rule hides its alarm. A scenario can make one rule's transmitter chatter (`chatter_rule`, `chatter_per_day`, `chatter_start_day`, `chatter_end_day`): its reading spikes 15% past the alarm limit on that share of ticks and each spike raises an operator alarm at once, with no hold. `investigate("sensors")` finds the transmitter and a `CH-SENSOR` repair ends the chatter; neither is a false dispatch, and the score does not charge that inspection, so repairing the transmitter scores the same as ignoring it.
+- **Maintenance.** The planner approves the agent's work orders and a technician comes. Technicians may not show up (the visit slips a day, and editing the order does not win the day back), and the compressor job waits 48 h for parts. The technician does the work named by the failure code. `investigate(subsystem)` opens an inspection order instead: a visit that repairs nothing, leaves the chiller running, and reports the fault and its failure code only if the fault is in that subsystem and has grown past severity 0.15 (about where its primary sensor has moved 3σ). The work-order documents in CouchDB are a fold over the ledger's events, rewritten after every write and every `advance_time`; AssetOpsBench's WO server reads them.
 - **Ledger.** Every cost, downtime span, failure, alert and work-order transition is a typed event (`schemas.LedgerEvent`) in `Sim.events`; the score's totals and the proposal's five KPIs (downtime, missed failures, false dispatches, alert load, SLA breaches) are folds over it, as is the count of inspection visits, which are not false dispatches.
 - **Crew.** A scenario names its technicians, their skills and travel time. A job nobody on the crew can do waits 48 h for a contractor. Arriving later than the priority's response target is an SLA breach.
 - **Ending.** At day 60 or on `finish()`, the final `step()` observation carries `reward` = score and `metadata.result`, which has the score's terms and references, costs, failure prevented, false dispatches, detection delay and the KPIs.
@@ -31,7 +31,7 @@ The score is the scenario sheet's seven weighted event terms, in downtime-hour e
 | failure (the chiller trips) | 24 |
 | false dispatch (a mechanical visit nothing called for) | 4 |
 | acknowledgement | 0.005 |
-| investigation (an inspection visit) | 0.5 |
+| investigation (an inspection visit, except of the sensors once a chatter has begun) | 0.5 |
 | unaddressed fault | 12 |
 | SLA breach the agent could have prevented | 2 |
 
@@ -87,6 +87,8 @@ OPENAI_BASE_URL=https://api.tokenrouter.com/v1 OPENAI_API_KEY=... \
   uv run python -m assetopsgym.agent --variant refleak_mid
 mise run plan-execute -- --variant refleak_mid --model Qwen/Qwen2.5-3B-Instruct   # AssetOpsBench's Plan-Execute agent
 mise run claude-agent -- --variant rl_fast.base   # either agent on Claude: claude-agent, claude-plan-execute
+mise run search-agent -- --variant rl_masked_by_blips.base --model Qwen/Qwen2.5-7B-Instruct --width 4   # parallel best-of-K search
+uv run python -m assetopsgym.memory_agent --model ... --window 8    # or reflect_agent --rounds 1; rollouts.py --agent memory|reflect
 infra/serve.sh                                 # vLLM on :8001 (GPU box); agent: OPENAI_BASE_URL=http://localhost:8001/v1
 infra/mlx.sh                                   # or Qwen3-8B 4-bit on :8001 on an Apple-silicon laptop; --model mlx-community/Qwen3-8B-4bit
 uv run openenv validate . --level static       # manifest check
@@ -103,6 +105,19 @@ with AssetOpsGymEnv(base_url="http://localhost:8000").sync() as env:
 
 Rewards only flow through `step()`, which is OpenEnv's simulation path. `list_tools`/`call_tool` on the client use the direct `/mcp` route: same tools, no reward.
 
+## Eval runs (T9)
+
+`infra/t9.sh` runs each agent (`AGENTS`, default tool loop, memory, and search at K=4 both adaptive and fixed) on every suite base variant × 3 test seeds (2000–2002), the full 60 days, against the model on :8001, then writes `runs/t9/table.md`: mean score ± 95% t-interval per agent and scenario, the do-nothing, threshold and oracle policies on the same seeds as reference rows, and how each agent ran (simulated days it drove itself before its loop stopped, why it stopped, tokens and LLM seconds per episode). `uv run python -m assetopsgym.eval_table <episodes.jsonl>...` rebuilds the table from any runs.
+
+```bash
+GPU=a100 MODEL=Qwen/Qwen3-8B infra/gcp.sh up spot   # serve.sh turns Qwen3's thinking off
+GPU=a100 infra/gcp.sh tunnel                        # in its own tab
+MAX_CONCURRENT_ENVS=8 uv run server                 # in its own tab
+infra/t9.sh                                         # ENVS=8 SEEDS=3 by default
+```
+
+The search agent's `--gate adaptive` samples one extra candidate on a decision and widens to `--width` only if the two disagree; acknowledgements are never searched.
+
 ## Profiling (T10)
 
 With `AOG_PROFILE_DIR` set, every agent also appends each episode's summary and full result to `episodes.jsonl` and writes what it saw and said to `transcripts/<episode id>.json`; the summary's `stopped` says why the agent's loop ended if the episode did not end by itself (turn limit, context full, no tool calls, refusal).
@@ -116,6 +131,12 @@ uv sync --extra profile                             # wandb
 ```
 
 Add a stage with `with env.prof.span("sim.something", rows=n): ...`; names are dotted and the first segment groups them (`env`, `tool`, `sim`, `couch`, `mcp`, `llm`, `client`). `profiling.GPUSampler` polls nvidia-smi for utilization and memory when the runner is on the serving host. When the model is served elsewhere, `infra/serve.sh` with `GPU_LOG` set writes a line a second there, and `rollouts.py --gpu-log <copy of it>` folds the lines inside the batch's time window into the batch (the two clocks must agree). `--vllm-metrics <server>/metrics` adds what vLLM itself did during the batch: queue, prompt-reading and generation time, time to first token, and prefix-cache use. For the inference side, run the vLLM server under `nsys profile -t cuda,nvtx -o vllm` and read the PyTorch Profiler trace vLLM writes when started with `VLLM_TORCH_PROFILER_DIR`; W&B's system metrics cover GPU utilization when the run lives on the GPU host.
+
+`profile_report.py` folds any run directories into the T10 tables: time per episode (LLM vs environment, and inside it the simulator, CouchDB and AssetOpsBench calls), tokens and turns per episode, latency per stage (p50/p95), and per batch the vLLM queue/prefill/decode split, prefix-cache hit rate and, with `--gpu-log`, GPU utilisation and peak memory:
+
+```bash
+uv run python -m assetopsgym.profile_report runs/t9_exp1 runs/t9_exp2 --gpu-log runs/gpu.log
+```
 
 ## Layout
 
@@ -138,9 +159,12 @@ Add a stage with `with env.prof.span("sim.something", rows=n): ...`; names are d
 | `server/prompt.py` | the agent's instruction |
 | `server/app.py`, `client.py`, `openenv.yaml` | OpenEnv packaging |
 | `claude_agent.py`, `claude_plan_execute.py` | the same two agents on Claude's Messages API (`uv sync --extra claude`; `ANTHROPIC_API_KEY` or an `ant auth login` profile; default model `claude-opus-5-5`). The tool loop caches its conversation prefix. No fallback model: a refusal ends the episode |
-| `rollouts.py` | runs many episodes at once for any agent (`--envs` sessions, `--episodes`, seeds from `--seed0`) and reports rollouts per hour and per GPU-hour; the server needs `MAX_CONCURRENT_ENVS` ≥ `--envs` |
+| `rollouts.py` | runs many episodes at once for any agent (`--envs` sessions, `--episodes`, seeds from `--seed0`, a required `--tag`, `baseline` or `optimized`) and reports rollouts per hour and per GPU-hour; with `WANDB_PROJECT` set the batch is one W&B run with that tag (plus `--tags`) and a config of agent, model, envs, episodes, variants, seed0, limit and the model server's side (`--serving` for its flags as free text, `--gpu`, `--server`, `--context`), and with `AOG_PROFILE_DIR` set that directory is uploaded to the run as an artifact; the server needs `MAX_CONCURRENT_ENVS` ≥ `--envs` |
 | `baselines.py`, `tests/` | reference policies, anchors, integration tests |
-| `agent.py` | zero-shot agent over any OpenAI-compatible endpoint (TokenRouter, vLLM): a tool-calling loop that keeps the whole conversation |
+| `agent.py` | zero-shot agent over any OpenAI-compatible endpoint (TokenRouter, vLLM): a tool-calling loop that keeps the whole conversation. Its prompt states the turn budget (`--max-turns`, default 60) and every tool result ends with the turns left, the shift hours left and the hours a turn that still cover them; an identical read repeated while time stands still is told so. Plan-Execute states its rounds the same way |
+| `search_agent.py`, `verifier.py` | parallel best-of-K search: the tool loop, but a turn that would change the world (`--gate decisions`, the default) or every turn (`--gate always`) samples `--width` candidates concurrently at `--temperature`, and one is picked by the same model as judge (`--select judge`) or by majority vote (`--select vote`). Only the picked step reaches `env.step()`; the judge sees only the conversation. Width 1 under the decisions gate is the tool loop. `rollouts.py --agent search` takes the same flags, so episode concurrency × search width can be swept. Profile: `llm.sample`/`llm.judge` per request, `search.decide` per turn (wall) |
+| `memory_agent.py` | bounded memory: the tool loop, but once more than `--window` turns have piled up the oldest are folded into notes (one temperature-0 request, no tools) and the model sees only the notes plus the newest turns. Keeps the prompt from growing every turn and the episode from stopping on a full context |
+| `reflect_agent.py` | sequential reflection: the greedy step, then up to `--rounds` critiques of a world-changing step (check it against the evidence, call the same or better tools); only the final step joins the conversation. `--rounds 0` is the tool loop. With `search_agent.py`, compares spending extra inference in sequence with spending it in parallel |
 | `plan_execute.py` | AssetOpsBench's Plan-Execute agent, zero-shot, one run per decision round: each round plans, executes and ends in `advance_time`; the previous round's answer is carried as notes. Runs in AssetOpsBench's environment (`mise run plan-execute`); its code is unchanged |
 
 ## Known ceilings (deliberate, for the MVP)
@@ -150,9 +174,10 @@ Each line names its owner task on the team board.
 - **One asset, one fault per episode**; telemetry is a hand-tuned model (T5, T6). The repo's Chiller 6 data is noise (`analysis/chiller6.md`), and Dhaval's MATLAB failure-mode list replaces our three modes.
 - **Alerts run in the gym's process**, not a separate MCP server. Shelving is free; an acknowledgement costs 0.005.
 - **The score's weights are the scenario sheet's provisional ones**, not swept (T2). The SLA target (priority response time plus 4 h grace) and the 48 h contractor delay for a skill the crew lacks are flat too.
+- **The score is frozen, with a rough zero on two scenarios.** The zero is the threshold rule's mean cost over 20 seeds. On `cf_noshow` and `cf_remote_crew` the rule is late in only some seeds (a cost of 0 or about 48 each), so that mean is a rough estimate: 9.6 for `cf_remote_crew.base`, against 4.6 over 200 seeds. Agents on one scenario are measured against the same constant, so their order holds; the absolute scores on these two scenarios are less reliable.
 - **Work-order edits** after the technician arrives are refused (`WORK_ORDER_LOCKED`). A no-code request gets an inspection that never finds anything. Technicians are never busy on another job (T8).
 - **Each environment instance starts its own IoT and WO server processes** (about 10 s). The AssetOpsBench servers read their database names from the environment at start, so sharing one server pair across episodes needs a change upstream (T4, T11).
 - **Wall-clock audit (T4).** The gym writes work orders itself, in simulated time. Of the AssetOpsBench tools it exposes, only `latest_reading` (age) reads the real clock, and the gym rewrites it to simulated time. The other clock readers in the WO server (KPIs, calendar) are deliberately not exposed; its writes are hidden by `AOB_READONLY=1`.
 - **No Docker image yet.** It needs CouchDB and AssetOpsBench beside the gym (T11).
 - **The agent keeps the whole conversation**, so prompt tokens grow quadratically with turns (T9). The profile's `llm.chat` spans carry `messages` and `prompt_tokens` per turn, so the curve is in the data.
-- **No "before" number yet.** Last year's Plan-Execute profiling run is the baseline the report compares against; it has not been re-run on this gym (T10).
+- **The Plan-Execute baseline is profiled on this gym** (T10_RESULTS.md): 578 s and 221 LLM calls per episode, 96% of it LLM time, 24 rollouts/h on one RTX 4090; the T10 tables compare every agent against it.

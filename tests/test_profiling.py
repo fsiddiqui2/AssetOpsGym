@@ -1,14 +1,18 @@
 """The profiler folds spans into the report's numbers; the sinks only fire when configured."""
 
 import json
+import sys
 import threading
 import time
+from types import SimpleNamespace as NS
 
 import pytest
 
-from assetopsgym.profiling import (GPUSampler, Profiler, flatten,
-                                   gpu_summary, read_gpu_log,
-                                   vllm_work)
+from assetopsgym import profiling
+from assetopsgym.profiling import (GPUSampler, Profiler, RunConfig,
+                                   flatten, gpu_summary,
+                                   log_episodes, read_gpu_log,
+                                   vllm_work, wandb_run)
 
 
 def test_spans_nest_per_thread_and_fold_by_name():
@@ -160,3 +164,108 @@ def test_vllm_work_is_the_difference_of_two_scrapes():
     idle = vllm_work(page(10, 1, 2, 5, 1, 9, 1, 1, 1),
                      page(10, 1, 2, 5, 1, 9, 1, 1, 1))
     assert idle.requests == 0 and idle.ttft_mean_s is None
+
+
+class FakeArtifact:
+    def __init__(self, name: str, type: str):
+        self.name, self.type, self.dirs = name, type, []
+
+    def add_dir(self, path: str) -> None:
+        self.dirs.append(path)
+
+
+class FakeRun:
+    id = "r1"
+
+    def __init__(self, config: dict):
+        self.tags, self.logged = (), []
+        self.config = dict(config)
+        self.artifacts = []
+
+    def log(self, row: dict) -> None:
+        self.logged.append(row)
+
+    def log_artifact(self, art: FakeArtifact) -> None:
+        self.artifacts.append(art)
+
+
+@pytest.fixture
+def fake_wandb(monkeypatch):
+    """wandb.init's calls; nothing leaves the process."""
+    started = []
+
+    def init(project, job_type, dir, config):
+        started.append(project)
+        return FakeRun(config)
+
+    monkeypatch.setitem(sys.modules, "wandb",
+                        NS(run=None, init=init,
+                           Artifact=FakeArtifact))
+    monkeypatch.setattr(profiling, "_wandb_run", None)
+    monkeypatch.setattr(profiling, "_wandb_tried", False)
+    monkeypatch.setenv("WANDB_PROJECT", "fake")
+    monkeypatch.delenv("AOG_PROFILE_DIR", raising=False)
+    return started
+
+
+def test_wandb_run_takes_tags_and_config_before_any_emit(
+        fake_wandb):
+    c = RunConfig(tag="optimized", tags=("fp8",), agent="tool_loop",
+                  model="m", envs=10, episodes=40,
+                  variants=("rl_fast.base", None), seed0=2000,
+                  limit=60, serving="fp8 kv cache",
+                  gpu="RTX A6000 48 GB", server="vLLM 0.32.0",
+                  context=40960)
+    run = wandb_run(c)
+    assert run.tags == ("optimized", "fp8")
+    assert run.config == {
+        "tag": "optimized", "tags": ("fp8",),
+        "agent": "tool_loop", "model": "m", "envs": 10,
+        "episodes": 40, "variants": ("rl_fast.base", None),
+        "seed0": 2000, "limit": 60, "serving": "fp8 kv cache",
+        "gpu": "RTX A6000 48 GB", "server": "vLLM 0.32.0",
+        "context": 40960}
+    p = Profiler(episode_id="e")
+    with p.span("env.step"):
+        pass
+    p.emit(variant="healthy")  # an episode's profile: same run
+    assert fake_wandb == ["fake"] and len(run.logged) == 1
+    assert wandb_run() is run
+    with pytest.raises(RuntimeError):
+        wandb_run(c)  # too late: the run exists
+
+
+def test_a_single_episode_starts_the_run_without_a_config(
+        fake_wandb):
+    p = Profiler(episode_id="e")
+    with p.span("env.step"):
+        pass
+    p.emit(variant="healthy")
+    run = wandb_run()
+    assert run.tags == () and run.config == {}
+    assert fake_wandb == ["fake"] and len(run.logged) == 1
+
+
+def test_an_episode_logs_each_kpi_and_score_term(fake_wandb):
+    from assetopsgym.agent import report
+    result = {"variant": "rl_fast.base", "end_reason": "x",
+              "kpis": {"downtime_hours": 3.5, "alert_load": 12},
+              "event_terms": {"false_dispatches": 1},
+              "event_score": {"cost": 4.0, "score": 0.9}}
+    step = NS(reward=0.9,
+              observation=NS(metadata={"result": result}))
+    report(step, Profiler(episode_id="e"), "m", "tool_loop", [])
+    row = wandb_run().logged[0]
+    assert row["profile/kpis/downtime_hours"] == 3.5
+    assert row["profile/kpis/alert_load"] == 12
+    assert row["profile/event_terms/false_dispatches"] == 1
+    assert row["profile/event_score/cost"] == 4.0
+
+
+def test_a_batch_directory_is_uploaded_as_one_artifact(
+        fake_wandb, tmp_path):
+    run = wandb_run()
+    log_episodes(run, tmp_path)
+    (art,) = run.artifacts
+    assert (art.name, art.type) == ("episodes-r1", "episodes")
+    assert art.dirs == [str(tmp_path)]

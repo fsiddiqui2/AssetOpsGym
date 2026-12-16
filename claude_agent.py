@@ -21,8 +21,9 @@ import json
 import anthropic
 
 from assetopsgym import AssetOpsGymEnv
-from assetopsgym.agent import (GUIDE, NUDGE, begin, call_tool,
-                               report, tool_text)
+from assetopsgym.agent import (NUDGE, TURNS, begin, call_tool,
+                               guide, report, tool_text,
+                               turns_left)
 from assetopsgym.profiling import Profiler, Span
 
 NAME = "claude_tool_loop"  # this agent, in profiles and rollouts.py
@@ -56,7 +57,8 @@ def run_episode(env, client: anthropic.Anthropic, model: str,
               "input_schema": t.input_schema
               or {"type": "object", "properties": {}}}
              for t in env.list_tools()]
-    system = meta["instruction"] + "\n\n" + GUIDE
+    system = (meta["instruction"] + "\n\n"
+              + guide(max_turns, TURNS))
     messages = [{"role": "user", "content": "Your shift starts now."}]
     nudges, step = 0, None
     prof.meta["stopped"] = "turn limit"  # unless something else does
@@ -92,7 +94,8 @@ def run_episode(env, client: anthropic.Anthropic, model: str,
             step = call_tool(env, prof, c.name, c.input)
             results.append({
                 "type": "tool_result", "tool_use_id": c.id,
-                "content": tool_text(step.observation),
+                "content": tool_text(step.observation)
+                + turns_left(max_turns - turn - 1),
                 "is_error": step.observation.error is not None})
         messages.append({"role": "user", "content": results})
         if step.done:
