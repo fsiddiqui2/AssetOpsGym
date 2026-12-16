@@ -101,10 +101,16 @@ Mean seconds per request, from vLLM's own metrics:
 - **Prefix caching matters even without batching:** with it off, prefill goes from 0.09 to
   2.56 s a request and the baseline drops to 16.1 rollouts per GPU-hour.
 
-Read these with three cautions. Episodes end on a full context after 6-12 of the 60 simulated
-days, so a rollout here is a truncated episode. fp8 scores lower (-0.15 over its three levels,
-against -0.07 for default at the same levels), though single batches at one stream also range from
--0.06 to -0.16. And the spread at 8-16 streams is wide (162-280 for fp8 at 16).
+Read these with three cautions.
+
+- **A rollout here is a truncated episode.** None of the 540 episodes was driven to day 60; the
+  median agent reached day 8 (the 10th to 90th percentile is 6-16). 333 stopped on a full
+  context, 127 on the turn limit and 72 because the model stopped calling tools; in 8 the model
+  ended the shift itself. The gym then runs the rest of the shift without the agent and scores it.
+- **fp8 changes what the model does.** At 8-16 streams 53 of 180 fp8 episodes stopped because the
+  model made no tool calls, against 11 of 180 on default flags, and the score is lower (-0.15
+  against -0.07). Single batches at one stream also range from -0.06 to -0.16.
+- **The spread at 8-16 streams is wide** (162-280 rollouts per GPU-hour for fp8 at 16).
 
 ## Limitations
 
