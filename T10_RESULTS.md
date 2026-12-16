@@ -58,10 +58,53 @@ time *shares* (LLM % of wall) across them.
 
 ## Serving study (Rohan)
 
-`infra/sweep.sh` and `infra/study/`: Qwen3-8B on one A100 40 GB, vLLM 0.32.0, default vs fp8 KV
-cache vs prefix caching off, at 1-16 parallel streams. Results are in W&B
-(`hpml-projects/assetopsgym`, tags `default`, `fp8`, `nocache`). TODO: throughput and latency
-per configuration.
+`infra/sweep.sh` and `infra/study/`: the tool loop with Qwen3-8B on one A100 40 GB, vLLM 0.32.0,
+40,960-token context, run on Dec 11. Default flags vs an fp8 KV cache vs prefix caching off, at
+1-16 parallel episodes. Each row is the mean of 3 batches (± their standard deviation) of 20
+episodes, or 10 at one stream, on the ten base scenarios at development seeds (from 1000). The
+30 runs are in W&B (`hpml-projects/assetopsgym`, tags `default`, `fp8`, `nocache`).
+
+| configuration | streams | rollouts / GPU-h | vs baseline | tokens generated / s | GPU util % | prefix-cache hit % | score |
+|---|---|---|---|---|---|---|---|
+| **default (baseline)** | 1 | 45.8 ± 4.3 | 1.0x | 50 | 86 | 98 | -0.13 |
+| default | 4 | 119.2 ± 7.1 | 2.6x | 134 | 98 | 98 | -0.09 |
+| default | 8 | 127.1 ± 22.0 | 2.8x | 146 | 99 | 95 | -0.07 |
+| default | 12 | 130.8 ± 28.7 | 2.9x | 143 | 99 | 94 | -0.06 |
+| default | 16 | 55.0 ± 11.0 | 1.2x | 64 | 99 | 71 | -0.07 |
+| fp8 KV cache | 8 | 251.7 ± 2.4 | 5.5x | 228 | 97 | 98 | -0.17 |
+| **fp8 KV cache** | 12 | 270.1 ± 24.3 | 5.9x | 253 | 98 | 98 | -0.12 |
+| fp8 KV cache | 16 | 210.5 ± 61.8 | 4.6x | 219 | 98 | 96 | -0.17 |
+| prefix caching off | 1 | 16.1 ± 0.0 | 0.35x | 21 | 94 | 0 | -0.16 |
+| prefix caching off | 4 | 22.6 ± 1.1 | 0.49x | 24 | 100 | 0 | -0.06 |
+
+Mean seconds per request, from vLLM's own metrics:
+
+| configuration | streams | queue | prefill | decode | time to first token | end to end |
+|---|---|---|---|---|---|---|
+| default (baseline) | 1 | 0.00 | 0.09 | 1.29 | 0.14 | 1.43 |
+| default | 4 | 0.00 | 0.13 | 1.79 | 0.21 | 2.00 |
+| default | 8 | 0.32 | 0.30 | 2.80 | 0.74 | 3.53 |
+| default | 12 | 0.80 | 0.41 | 3.71 | 1.36 | 5.07 |
+| default | 16 | 8.53 | 1.29 | 7.46 | 9.99 | 17.45 |
+| fp8 KV cache | 8 | 0.00 | 0.14 | 1.66 | 0.23 | 1.89 |
+| fp8 KV cache | 12 | 0.00 | 0.15 | 2.14 | 0.25 | 2.39 |
+| fp8 KV cache | 16 | 0.11 | 0.22 | 3.12 | 0.44 | 3.56 |
+| prefix caching off | 1 | 0.00 | 2.56 | 1.38 | 2.62 | 4.00 |
+| prefix caching off | 4 | 1.50 | 3.02 | 6.81 | 4.63 | 11.45 |
+
+- **Batching gives 2.6x at 4 streams and little more up to 12**, then falls to 1.2x at 16. The
+  likely cause is KV-cache capacity (139,552 tokens): at 16 streams the prefix-cache hit rate
+  drops to 71% and a request waits 8.5 s in the queue.
+- **An fp8 KV cache (287,040 tokens) removes the queueing** and reaches 5.9x at 12 streams. Part
+  of that is shorter episodes (47 requests each against 54 for default at 12); by tokens
+  generated per second the gain over the baseline is 5.0x.
+- **Prefix caching matters even without batching:** with it off, prefill goes from 0.09 to
+  2.56 s a request and the baseline drops to 16.1 rollouts per GPU-hour.
+
+Read these with three cautions. Episodes end on a full context after 6-12 of the 60 simulated
+days, so a rollout here is a truncated episode. fp8 scores lower (-0.15 over its three levels,
+against -0.07 for default at the same levels), though single batches at one stream also range from
+-0.06 to -0.16. And the spread at 8-16 streams is wide (162-280 for fp8 at 16).
 
 ## Limitations
 
