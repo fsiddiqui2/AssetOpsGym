@@ -28,8 +28,10 @@
 #SBATCH --time=04:00:00
 #SBATCH --output=vllm-%j.log
 cd "$SLURM_SUBMIT_DIR"
-# the driver here cannot load vLLM's PyPI (CUDA 13) build
-export VLLM_RUN="uv run --project infra/insomnia"
+# the driver here cannot load vLLM's PyPI (CUDA 13) build.
+# Set VLLM_RUN yourself to wrap the server, e.g. in
+# `nsys profile ... env PATH=<venv>/bin:$PATH`.
+export VLLM_RUN=${VLLM_RUN:-"uv run --project infra/insomnia"}
 # the nodes' nvcc is too old for FlashInfer's JIT sampler
 export VLLM_USE_FLASHINFER_SAMPLER=0
 LOCAL=/local/$USER  # node-local disk for vLLM's compile caches
