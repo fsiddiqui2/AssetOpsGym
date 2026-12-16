@@ -128,6 +128,8 @@ def run_calls(env, prof: Profiler, tool_calls, messages: list):
             args = json.loads(tc.function.arguments or "{}")
         except ValueError:
             args = {}
+        if not isinstance(args, dict):  # valid JSON, not an object
+            args = {}
         step = call_tool(env, prof, tc.function.name, args)
         messages.append({"role": "tool", "tool_call_id": tc.id,
                          "content": tool_text(step.observation)})
@@ -206,6 +208,8 @@ def drive(env, prof: Profiler, messages: list, max_turns: int,
             try:
                 args = json.loads(tc.function.arguments or "{}")
             except ValueError:
+                args = {}
+            if not isinstance(args, dict):  # valid JSON, not an object
                 args = {}
             step = call_tool(env, prof, tc.function.name, args)
             call = (tc.function.name, tc.function.arguments)
