@@ -46,7 +46,7 @@ def load(run: Path, min_score: float) -> list[dict]:
 
 
 def clean(m: dict) -> dict:
-    """Only the fields a chat template reads."""
+    """The fields a chat template reads, and the train mark."""
     keep = {"role": m["role"], "content": m.get("content") or ""}
     if m.get("tool_calls"):
         keep["tool_calls"] = [{"id": c["id"], "type": "function",
@@ -54,6 +54,8 @@ def clean(m: dict) -> dict:
                               for c in m["tool_calls"]]
     if m.get("tool_call_id"):
         keep["tool_call_id"] = m["tool_call_id"]
+    if m.get("train"):  # correct_agent.py: an expert's turn
+        keep["train"] = True
     return keep
 
 

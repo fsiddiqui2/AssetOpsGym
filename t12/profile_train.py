@@ -32,12 +32,13 @@ import train_lora
 from train_lora import END, OPEN, chunked_loss
 
 HEAD = OPEN + keep_think.THINK
+CONTEXT = 40960  # tokens served: nothing past it is ever seen
 STALL_S = 1800  # watchdog: no optimizer step for 30 min
 
 
-def render_v1(tok, ex: dict) -> tuple[str, list[tuple[int, int]]]:
-    """v1's text and spans: what the model writes after the
-    empty think block, through <|im_end|>."""
+def render_all(tok, ex: dict) -> tuple[str, list[tuple[int, int]]]:
+    """v1's text and every assistant turn's span: what the model
+    writes after the empty think block, through <|im_end|>."""
     text = keep_think.v1_text(tok, ex)
     spans, i = [], 0
     while (j := text.find(HEAD, i)) >= 0:
@@ -47,15 +48,50 @@ def render_v1(tok, ex: dict) -> tuple[str, list[tuple[int, int]]]:
     return text, spans
 
 
+def said(ex: dict) -> list[dict]:
+    return [m for m in ex["messages"] if m["role"] == "assistant"]
+
+
+def render_v1(tok, ex: dict) -> tuple[str, list[tuple[int, int]]]:
+    """The spans to train on: every turn, or in a corrected
+    episode (correct_agent.py) only those marked "train"."""
+    text, spans = render_all(tok, ex)
+    marked = any(m.get("train") for m in said(ex))
+    return text, [s for s, m in zip(spans, said(ex), strict=True)
+                  if m.get("train") or not marked]
+
+
+def render_boosted(tok, ex: dict) -> tuple[str, list[tuple[int, int]]]:
+    """The trained spans that count BOOST times: the first turn
+    and the turns that file a work order."""
+    text, trained = render_v1(tok, ex)
+    _, spans = render_all(tok, ex)
+    return text, [s for i, (s, m) in enumerate(zip(spans, said(ex)))
+                  if s in trained and (i == 0 or any(
+                      c["function"]["name"] == "create_work_order"
+                      for c in m.get("tool_calls", [])))]
+
+
+def encode(tok, ex: dict, boost: float) -> dict:
+    """train_lora.encode, which looks render up by name, with a
+    loss weight per token."""
+    train_lora.render = render_boosted
+    up = train_lora.encode(tok, ex)["labels"]
+    train_lora.render = render_v1
+    e = train_lora.encode(tok, ex)
+    weights = [boost if u != -100 else 1.0 for u in up]
+    return {"input_ids": e["input_ids"][:CONTEXT],
+            "labels": e["labels"][:CONTEXT],
+            "weights": weights[:CONTEXT]}
+
+
 def check_v1(tok, rows: list[dict]) -> int:
     """Each served prompt (keep_think's template, thinking off)
     is exactly the v1 text up to that turn's span."""
-    tpl = tok.chat_template
-    assert tpl.count(keep_think.CONDITION) == 1
-    patched = tpl.replace(keep_think.CONDITION, "true")
+    patched = keep_think.patch(tok.chat_template)
     n = 0
     for ex in rows:
-        text, spans = render_v1(tok, ex)
+        text, spans = render_all(tok, ex)
         turns = [i for i, m in enumerate(ex["messages"])
                  if m["role"] == "assistant"]
         assert len(turns) == len(spans), (len(turns), len(spans))
@@ -155,10 +191,11 @@ def export_profile(prof, out: Path) -> None:
 def train(data_path: str, model_name: str, out: Path,
           commit: Callable[[], None], steps_cap: int, accum: int,
           epochs: float, lr: float, rank: int, probe: bool,
-          resume: Path | None = None, done: int = 0) -> dict:
-    """resume: an adapter saved after step `done`. Continues its
-    data order and LR schedule; AdamW's moments start at zero
-    (they were not saved)."""
+          resume: Path | None = None, done: int = 0,
+          boost: float = 1.0, save_every: int = 10) -> dict:
+    """resume: an adapter to start from. With `done`, it was saved
+    after that step of this run: continues its data order, LR
+    schedule and, if it has an opt.pt, AdamW's state."""
     from peft import (LoraConfig, get_peft_model, load_peft_weights,
                       set_peft_model_state_dict)
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -170,11 +207,10 @@ def train(data_path: str, model_name: str, out: Path,
     t_start = time.time()
     tok = AutoTokenizer.from_pretrained(model_name)
     rows = [json.loads(x) for x in open(data_path)]
-    checked = check_v1(tok, rows[:5])
+    checked = check_v1(tok, rows)
     print(f"v1 text matches the keep_think prompts on {checked} turns",
           flush=True)
-    train_lora.render = render_v1  # encode() looks render up by name
-    data = [train_lora.encode(tok, r) for r in rows]
+    data = [encode(tok, r, boost) for r in rows]
     lens = sorted(len(e["input_ids"]) for e in data)
     trained = sum(sum(x != -100 for x in e["labels"]) for e in data)
     stats = {"episodes": len(data), "tokens_median": lens[len(lens) // 2],
@@ -217,6 +253,11 @@ def train(data_path: str, model_name: str, out: Path,
             3.14159 * max(0, s - warm) / max(1, steps - warm))).item()))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: scale(s + done))
+    if done and (resume / "opt.pt").exists():
+        state = torch.load(resume / "opt.pt", map_location="cuda")
+        opt.load_state_dict(state["opt"])
+        torch.cuda.set_rng_state(state["rng"].cpu())
+        print("optimizer state restored", flush=True)
     g = torch.Generator().manual_seed(0)
     order: list[int] = []
     while len(order) < steps * accum:
@@ -250,12 +291,14 @@ def train(data_path: str, model_name: str, out: Path,
         ev[0].record()
         ids = torch.tensor([e["input_ids"]], device="cuda")
         y = torch.tensor(e["labels"][1:], device="cuda")
+        wt = torch.tensor(e["weights"][1:], device="cuda")
         with set_checkpoint_early_stop(False), record_function("forward"):
             h = inner.model(input_ids=ids).last_hidden_state[0, :-1]
         ev[1].record()
         with set_checkpoint_early_stop(False), record_function("loss"):
             m = y != -100
-            loss = chunked_loss(inner.lm_head, h[m], y[m]) / accum
+            loss = chunked_loss(inner.lm_head, h[m], y[m],
+                                wt[m]) / accum
         ev[2].record()
         phases.in_bwd = True
         with record_function("backward"):
@@ -308,8 +351,12 @@ def train(data_path: str, model_name: str, out: Path,
                 "min": round((time.time() - t0) / 60, 1),
                 "peak_gb": gb(peak)}), flush=True)
             run = 0.0
-            if step % 10 == 0 and step < steps:
-                model.save_pretrained(str(out / f"adapter_step{step}"))
+            if step % save_every == 0 and step < steps:
+                ck = out / f"adapter_step{step}"
+                model.save_pretrained(str(ck))
+                torch.save({"opt": opt.state_dict(),
+                            "rng": torch.cuda.get_rng_state()},
+                           ck / "opt.pt")
                 commit()
     train_s = time.time() - t0
     model.save_pretrained(str(out / "adapter"))
@@ -330,8 +377,7 @@ def train(data_path: str, model_name: str, out: Path,
     commit()
     print(json.dumps(res), flush=True)
     if probe:
-        tok.chat_template = tok.chat_template.replace(
-            keep_think.CONDITION, "true")
+        tok.chat_template = keep_think.patch(tok.chat_template)
         try:
             train_lora.probe(model, tok, rows, thinking=False)
         except Exception as x:  # the adapter is saved either way

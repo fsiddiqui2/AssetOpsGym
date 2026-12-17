@@ -184,6 +184,7 @@ class Script:
             env, prof, self.site, self.asset,
             self.start - timedelta(days=HISTORY_DAYS), self.start))
         self.decisions: list[str] = []
+        self.hidden_at: dict[datetime, dict[str, float]] = {}
 
     def call(self, name: str, args: dict) -> Call:
         self.n += 1
@@ -251,9 +252,7 @@ class Script:
         seen = shown_z(base, now)
         for name in seen:
             self.shown[name].append(seen[name])
-        hidden = zscores(self.hidden_base, readings(
-            self.env, self.prof, self.site, self.asset,
-            self.now - timedelta(hours=24), self.now))
+        hidden = self.hidden(self.now)
         for name, z in hidden.items():
             self.hidden_z[name].append(z)
         day = (self.now - self.start).total_seconds() / 86400
@@ -314,6 +313,15 @@ class Script:
         calls += adv + self.reads(at)
         self.now = at
         return Message(" ".join(parts), calls)
+
+    def hidden(self, at: datetime) -> dict[str, float]:
+        """The running-tick medians' shift over the 24 h before
+        `at`, from calls that stay out of the transcript."""
+        if at not in self.hidden_at:
+            self.hidden_at[at] = zscores(self.hidden_base, readings(
+                self.env, self.prof, self.site, self.asset,
+                at - timedelta(hours=24), at))
+        return self.hidden_at[at]
 
     def rising(self, name: str) -> bool:
         """The shown shift has climbed over the last three checks to

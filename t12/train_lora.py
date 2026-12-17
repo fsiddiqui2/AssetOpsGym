@@ -136,16 +136,18 @@ def probe(model, tok, rows: list[dict], thinking: bool) -> None:
 
 
 def chunked_loss(lm_head, h: torch.Tensor, y: torch.Tensor,
-                 chunk: int = 2048) -> torch.Tensor:
-    """Mean cross-entropy over (h, y) pairs, a chunk of positions at
-    a time, recomputing each chunk's logits in backward."""
-    def piece(hh, yy):
-        return F.cross_entropy(lm_head(hh).float(), yy, reduction="sum")
+                 w: torch.Tensor, chunk: int = 2048) -> torch.Tensor:
+    """Mean cross-entropy over (h, y) pairs weighted by w, a chunk
+    of positions at a time, recomputing each chunk's logits in
+    backward."""
+    def piece(hh, yy, ww):
+        return (F.cross_entropy(lm_head(hh).float(), yy,
+                                reduction="none") * ww).sum()
     total = h.new_zeros((), dtype=torch.float32)
     for a in range(0, h.shape[0], chunk):
         total = total + checkpoint(piece, h[a:a + chunk], y[a:a + chunk],
-                                   use_reentrant=False)
-    return total / max(1, h.shape[0])
+                                   w[a:a + chunk], use_reentrant=False)
+    return total / w.sum().clamp(min=1)
 
 
 def main():
@@ -240,7 +242,8 @@ def main():
         y = torch.tensor(e["labels"][1:], device="cuda")
         h = inner.model(input_ids=ids).last_hidden_state[0, :-1]
         m = y != -100
-        loss = chunked_loss(inner.lm_head, h[m], y[m]) / a.accum
+        loss = chunked_loss(inner.lm_head, h[m], y[m],
+                            torch.ones_like(y[m])) / a.accum
         loss.backward()
         run += loss.item()
         if (n + 1) % a.accum == 0:

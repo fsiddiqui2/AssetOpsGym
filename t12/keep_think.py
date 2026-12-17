@@ -10,8 +10,9 @@ from earlier ones, so from the second turn on vLLM showed v1 a
 history it never saw, and it stopped calling tools.
 
 This writes a copy of Qwen3's template that keeps the empty block
-on every assistant turn, and proves, turn by turn on a few
-episodes, that every prompt vLLM will build with it (thinking off)
+on every assistant turn, also on those before a later user message
+(the tool loop's nudge after a turn without a tool call), and
+proves, turn by turn on a few episodes, that every prompt vLLM will build with it (thinking off)
 is exactly the v1 training text up to that turn. Then:
 
     vllm serve Qwen/Qwen3-8B ... --lora-modules expert=/workspace/lora \\
@@ -27,7 +28,17 @@ import re
 
 OPEN = "<|im_start|>assistant\n"
 THINK = "<think>\n\n</think>\n\n"
-CONDITION = "loop.last or (not loop.last and reasoning_content)"
+CONDITIONS = ("loop.last or (not loop.last and reasoning_content)",
+              "loop.index0 > ns.last_query_index")
+
+
+def patch(template: str) -> str:
+    for c in CONDITIONS:
+        if template.count(c) != 1:
+            raise SystemExit("this Qwen3 template has a different "
+                             "shape; not patching it")
+        template = template.replace(c, "true")
+    return template
 
 
 def v1_text(tok, ex: dict) -> str:
@@ -48,11 +59,7 @@ def main():
     a = p.parse_args()
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model)
-    tpl = tok.chat_template
-    if tpl.count(CONDITION) != 1:
-        raise SystemExit("this Qwen3 template has a different shape; "
-                         "not patching it")
-    patched = tpl.replace(CONDITION, "true")
+    patched = patch(tok.chat_template)
     rows = [json.loads(line) for line in open(a.data)][:a.episodes]
     checked = 0
     for ex in rows:
