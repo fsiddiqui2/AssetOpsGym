@@ -104,7 +104,8 @@ training for. The fix is to show it those places, with the expert's answer:
   expert rebuilds the date, readings and open orders from the conversation and answers the rest. 124
   episodes on dev seeds 1000-1004; the 94 that scored at least 0.5 were kept.
 - **Mix** (`t12/build_mix.py`): those 94 plus 60 clean expert episodes. The mistakes are in the
-  context but are never trained on. Turns that file a work order count 3 times.
+  context but are never trained on. The first turn and the
+  turns that file a work order count 3 times.
 - **Train**: from the failed adapter, an update every 2 episodes instead of 8, 154 updates, 123 min on
   one A100 80 GB, 44.8 GB peak. Loss over the last 44 episodes: 0.001.
 
@@ -131,8 +132,8 @@ planned and 20 run, to stay inside the GPU budget.
   has to do it in its head. A tool that extrapolates the trend would be the direct fix.
 - `cw_parts_wait` is lost by both (-0.20): the parts wait is too long for a check every 72 h.
 
-What was not isolated: corrections, 4 times as many updates and the work-order weight changed
-together, so the gain is not attributed to any one of them.
+What was not isolated: corrections, 4 times as many updates and the extra turn weights
+changed together, so the gain is not attributed to any one of them.
 
 Files: `t12/train_run/*_corrections.*` (step log, metrics, per-episode scores). W&B
 `hpml-projects/assetopsgym`: training `boravf6w` (with the training set as an artifact), test
