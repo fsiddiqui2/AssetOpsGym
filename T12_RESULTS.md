@@ -9,8 +9,9 @@ harness at test time.
 own perfect episodes failed at test time (-0.11 to -0.13, the do-nothing level). One DAgger-style
 round, in which the expert answers conversations that already contain a mistake, took the same adapter
 to **0.79 on the same 30 test episodes** (0.77 over 50; the expert gets 0.85 on those 50, the
-threshold rule 0.25). It finishes every shift with no false dispatches. The limit of the claim: the
-test seeds change the noise, not the scenarios, which were all in the training data.
+threshold rule 0.25). It finishes every shift with no false dispatches. On 20 fault timings that are
+nowhere in the training data it scores **0.88**, against the expert's 0.89. The limit of the claim:
+the kinds of fault and of complication are the ones it was trained on.
 
 ## Pipeline
 
@@ -36,6 +37,7 @@ trained tokens (28% of all tokens). Training: one A100 SXM 80 GB, 41 steps, 119 
 | **LoRA v1 retrained + template fix** | 30 | **-0.11** | 3/30 | 4 | no tool calls 27, context full 3 | 86k |
 | **LoRA v1 + corrections** | 30 | **0.79** | 21/30 | 0 | horizon 30 | 444k |
 | **LoRA v1 + corrections**, with 20 fresh episodes | 50 | **0.77** | 35/50 | 0 | horizon 50 | 445k |
+| **LoRA v1 + corrections**, 20 unseen fault timings (expert: 0.89) | 20 | **0.88** | 20/20 | 0 | horizon 20 | - |
 | LoRA v2 | 1 of 30 | (-1.0) | - | - | context full; 29 lost to proxy errors | - |
 
 Per scenario, the LoRA v1 student matches the base model almost exactly (both at the do-nothing
@@ -132,12 +134,39 @@ planned and 20 run, to stay inside the GPU budget.
   has to do it in its head. A tool that extrapolates the trend would be the direct fix.
 - `cw_parts_wait` is lost by both (-0.20): the parts wait is too long for a check every 72 h.
 
+### Fault timings it never saw
+
+A test seed changes only the noise: each scenario's fault starts on the same day as in training. So we
+took the suite's eight faulty scenarios and gave them 20 new onset days and fault speeds
+(`t12/held_out.py`), committed the list (522b458), and ran the student on them once, seed 2010.
+
+| 20 episodes | score | failures prevented | false dispatches |
+|---|---|---|---|
+| corrected student | **0.88** (95% 0.70-1.00) | 20/20 | 0 |
+| expert | 0.89 | 18/20 | 1 |
+| threshold rule | -0.04 | | |
+| do nothing | -0.29 | | |
+
+- **It has not memorized days.** It files on new days that fit the new onsets, and 1,137 of the 1,140
+  readings it wrote equal the tool result.
+- **Its trigger is looser than the expert's.** It filed 3 days before the expert in 6 episodes, in 4
+  of them at -2.5 to -2.9 sd, under the expert's 3 sd rule. That saved two fast leaks the expert
+  caught too late. It is not better judgement: the same looseness could cost false dispatches
+  elsewhere, though there were none here or in the 10 healthy test episodes.
+- **It does not work out the time to failure.** It wrote "13 days" or "18 days" in 14 of 20 orders,
+  whatever the trend. That cost it 2 of the 3 `cf_incipient_defer` episodes (0.0 and -0.33; the
+  expert got 1.0), the same mistake as in the main test. When the shift was nearly over, the guess
+  still led to the right order.
+
+18 of the 20 were run twice: in the first attempt Modal's gateway refused requests for about 20 s,
+which ended them without a result. The 2 that had finished were kept.
+
 What was not isolated: corrections, 4 times as many updates and the extra turn weights
 changed together, so the gain is not attributed to any one of them.
 
 Files: `t12/train_run/*_corrections.*` (step log, metrics, per-episode scores). W&B
 `hpml-projects/assetopsgym`: training `boravf6w` (with the training set as an artifact), test
-`9ry6thr5`, `g82gj5re`, `9bo42qde`. Adapter:
+`9ry6thr5`, `g82gj5re`, `9bo42qde`, unseen timings `nlbhmm3l` and `xrznpw2a`. Adapter:
 https://huggingface.co/fsiddiqui2/qwen3-8b-assetopsgym-t12-lora-corrected
 
 ## Findings
@@ -167,8 +196,8 @@ https://huggingface.co/fsiddiqui2/qwen3-8b-assetopsgym-t12-lora-corrected
   https://huggingface.co/fsiddiqui2/qwen3-8b-assetopsgym-t12-lora.
 - v2 was evaluated on one episode only; the rest failed on RunPod proxy 405/504 errors caused by
   its runaway, very long requests.
-- **Generalization is only tested across seeds.** A seed changes the noise; each scenario's fault still
-  starts on the same day as in training. Unseen onset days and fault speeds were not tested.
+- **Generalization is tested over seeds and fault timings only.** New kinds of fault, complications or
+  equipment were not tested, and the timing test is one seed per timing.
 - The corrected student is a single training run (one training seed).
 - Student evaluations use 3 to 5 test seeds (30 to 50 episodes); the teacher uses 10 (100 episodes).
 
@@ -191,4 +220,6 @@ python t12/build_mix.py ...
 SFT_DATA=mix.jsonl modal run --detach t12/modal_train.py \
   --name fix --init resumed/adapter --accum 2 --boost 3
 ADAPTER=fix/adapter modal deploy t12/modal_serve.py
+# unseen fault timings: this gym, then rollouts with its --list as --variant, --seed0 2010
+python t12/held_out.py --port 8010
 ```
