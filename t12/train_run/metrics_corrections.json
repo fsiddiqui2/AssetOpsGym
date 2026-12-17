@@ -1,0 +1,24 @@
+{
+  "episodes": 154,
+  "tokens_median": 39303,
+  "tokens_max": 40960,
+  "tokens_total": 6064657,
+  "trained_tokens": 1430655,
+  "steps": 154,
+  "accum": 2,
+  "micro_batches": 308,
+  "resumed_after_step": 0,
+  "lora_params": 43646976,
+  "render_s": 49.4,
+  "load_s": 10.8,
+  "train_s": 7395.8,
+  "weights_gb": 15.42,
+  "peak_alloc_gb": 44.8,
+  "max_reserved_gb": 51.6,
+  "torch": "2.13.0+cu129",
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "profile_window": [
+    2,
+    3
+  ]
+}

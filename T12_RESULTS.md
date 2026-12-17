@@ -5,11 +5,12 @@ drift_check, which reads the sensors and moves the clock in code, scores 0.88. T
 supervised fine-tuning on expert transcripts can teach the plain tool loop that skill, with no
 harness at test time.
 
-**Short answer: not yet.** The teacher is strong (0.87 on the test seeds), but both LoRA
-students failed at test time, with train/serve chat-template mismatches that we diagnosed. We
-then retrained v1 and served it with the fix (`t12/keep_think.py`): the prompts now match the
-training text, and the student **still scores at the do-nothing level (-0.11)**. The template
-mismatch was real but was not the only cause (see "v1 retrained" below).
+**Short answer: yes, after one round of corrections.** LoRA students trained only on the expert's
+own perfect episodes failed at test time (-0.11 to -0.13, the do-nothing level). One DAgger-style
+round, in which the expert answers conversations that already contain a mistake, took the same adapter
+to **0.79 on the same 30 test episodes** (0.77 over 50; the expert gets 0.85 on those 50, the
+threshold rule 0.25). It finishes every shift with no false dispatches. The limit of the claim: the
+test seeds change the noise, not the scenarios, which were all in the training data.
 
 ## Pipeline
 
@@ -33,6 +34,8 @@ trained tokens (28% of all tokens). Training: one A100 SXM 80 GB, 41 steps, 119 
 | base Qwen3-8B tool loop, 40k window | 30 | -0.10 | 3/30 | 3 | no tool calls 13, turn limit 10, context full 7 | 824k |
 | **LoRA v1** | 30 | **-0.13** | 3/30 | 4 | no tool calls 30 | 59k |
 | **LoRA v1 retrained + template fix** | 30 | **-0.11** | 3/30 | 4 | no tool calls 27, context full 3 | 86k |
+| **LoRA v1 + corrections** | 30 | **0.79** | 21/30 | 0 | horizon 30 | 444k |
+| **LoRA v1 + corrections**, with 20 fresh episodes | 50 | **0.77** | 35/50 | 0 | horizon 50 | 445k |
 | LoRA v2 | 1 of 30 | (-1.0) | - | - | context full; 29 lost to proxy errors | - |
 
 Per scenario, the LoRA v1 student matches the base model almost exactly (both at the do-nothing
@@ -69,8 +72,12 @@ the repeated steps agree to within 0.001. Served by `t12/modal_serve.py` (vLLM 0
 episodes (seeds 2000-2002), temperature 0. Score -0.11; do-nothing scores -0.06 on the same episodes.
 
 What was ruled out:
-- **Template:** all 3,280 assistant turns of the training data render identically with the fixed
+- **Template, on the training data:** all 3,280 assistant turns render identically with the fixed
   template (3,116 differ with the stock one), and vLLM's own tokens matched on the 3 turns checked.
+  **Correction:** this held only until the first stall. After the gym's "Keep going" message the
+  first version of the fix still dropped the think block from earlier turns. The -0.11 was measured
+  with that version. `keep_think.py` now covers both cases; with it the same adapter still stalls in
+  20 of 20 dev episodes (-0.06), so the template was not what held it back.
 - **Adapter loading:** the training loss measured through vLLM is 0.001-0.008 per turn on the first
   four turns of two episodes, in line with training.
 - **Given the expert's history, it does call tools:** right after training it called them on all 6
@@ -85,13 +92,58 @@ What goes wrong is the student's own history:
 - A mean loss of 0.009 hides this: a few wrong tokens on turn 1 are enough, because every later turn
   was only ever trained after a perfect turn 1.
 
-Not tried: more weight or epochs on turn 1; training on histories with mistakes in them (DAgger
-style); forcing a tool call at serving time.
-
 One difference from training remains: the description of `asset_detail` lacks one sentence (an older
 AssetOpsBench checkout). Turn 1 goes wrong in the same way with the training tools.
 
+## One round of corrections (Dec 17)
+
+The student had only ever seen perfect histories, so one wrong turn left it somewhere it had no
+training for. The fix is to show it those places, with the expert's answer:
+
+- **Collect** (`correct_agent.py`): the student, or a scripted mistake, takes some of the turns; the
+  expert rebuilds the date, readings and open orders from the conversation and answers the rest. 124
+  episodes on dev seeds 1000-1004; the 94 that scored at least 0.5 were kept.
+- **Mix** (`t12/build_mix.py`): those 94 plus 60 clean expert episodes. The mistakes are in the
+  context but are never trained on. Turns that file a work order count 3 times.
+- **Train**: from the failed adapter, an update every 2 episodes instead of 8, 154 updates, 123 min on
+  one A100 80 GB, 44.8 GB peak. Loss over the last 44 episodes: 0.001.
+
+| | old adapter | corrected | expert, same episodes |
+|---|---|---|---|
+| dev gate, 20 episodes (seeds 1005-1006) | -0.06 | 0.66 | - |
+| test, seeds 2000-2002, 30 episodes | -0.11 | **0.79** | 0.88 |
+| fresh test, seeds 2003-2004, 20 episodes | - | **0.73** | 0.80 |
+| all 50 test episodes | - | **0.77** (95% 0.62-0.89) | 0.85 |
+| turn 1 right | 0 of 30 | 50 of 50 | |
+| episodes with a stall | 29 of 30 | 0 of 50 | |
+
+The old adapter's dev and test rows use the full and the first template fix, respectively. The 95%
+range resamples episodes. Each test set was run once, after the dev gate passed. The first 30 had
+already been used to diagnose the old adapter; the 20 fresh ones had not. 30 fresh episodes were
+planned and 20 run, to stay inside the GPU budget.
+
+- **It reads the sensors.** 2,845 of the 2,850 readings it wrote in the 50 test episodes equal the
+  tool result it had just received; the other 5 are off by less than 0.1.
+- **It scores the same as the expert in 47 of 50 episodes.**
+- **All 3 losses are one mistake.** In `cf_incipient_defer` it finds the fault on the expert's day,
+  then guesses the time to failure ("about 18 days" where the expert computed 32) and files an
+  urgent order where a planned one was right (-0.43). The expert does this sum in code; the student
+  has to do it in its head. A tool that extrapolates the trend would be the direct fix.
+- `cw_parts_wait` is lost by both (-0.20): the parts wait is too long for a check every 72 h.
+
+What was not isolated: corrections, 4 times as many updates and the work-order weight changed
+together, so the gain is not attributed to any one of them.
+
+Files: `t12/train_run/*_corrections.*` (step log, metrics, per-episode scores). W&B
+`hpml-projects/assetopsgym`: training `boravf6w` (with the training set as an artifact), test
+`9ry6thr5`, `g82gj5re`, `9bo42qde`. Adapter:
+https://huggingface.co/fsiddiqui2/qwen3-8b-assetopsgym-t12-lora-corrected
+
 ## Findings
+
+- **Imitating perfect episodes was not enough.** The training loss was already 0.009 when the student
+  scored at the do-nothing level, so the loss did not show the failure; playing episodes did. A round
+  with corrected mistakes and more updates fixed it.
 
 - **Imitation fine-tuning of a tool-calling agent is very sensitive to the exact chat template
   at serving time**, and for Qwen3 the thinking/non-thinking switch changes how *past* turns are
@@ -114,7 +166,10 @@ AssetOpsBench checkout). Turn 1 goes wrong in the same way with the training too
   https://huggingface.co/fsiddiqui2/qwen3-8b-assetopsgym-t12-lora.
 - v2 was evaluated on one episode only; the rest failed on RunPod proxy 405/504 errors caused by
   its runaway, very long requests.
-- Student evaluations use 3 test seeds (30 episodes); the teacher uses 10 (100 episodes).
+- **Generalization is only tested across seeds.** A seed changes the noise; each scenario's fault still
+  starts on the same day as in training. Unseen onset days and fault speeds were not tested.
+- The corrected student is a single training run (one training seed).
+- Student evaluations use 3 to 5 test seeds (30 to 50 episodes); the teacher uses 10 (100 episodes).
 
 ## Reproduce
 
@@ -129,4 +184,10 @@ python t12/train_lora.py --data sft.jsonl --out lora
 # v1 + template fix, on Modal (SFT_DATA, VLLM_API_KEY: see each file)
 modal run --detach t12/modal_train.py
 ADAPTER=full/adapter modal deploy t12/modal_serve.py
+# corrections: collect (see each file's docstring), mix, train
+python -m assetopsgym.correct_agent --student expert ...
+python t12/build_mix.py ...
+SFT_DATA=mix.jsonl modal run --detach t12/modal_train.py \
+  --name fix --init resumed/adapter --accum 2 --boost 3
+ADAPTER=fix/adapter modal deploy t12/modal_serve.py
 ```
