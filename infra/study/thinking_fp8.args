@@ -1,0 +1,6 @@
+--max-model-len
+40960
+--default-chat-template-kwargs
+{"enable_thinking": true}
+--kv-cache-dtype
+fp8

@@ -1,0 +1,4 @@
+--max-model-len
+40960
+--profile-dir
+/tmp/hf_torch_prof

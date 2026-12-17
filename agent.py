@@ -238,6 +238,7 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None,
     prof = prof or Profiler()
     meta = begin(env, prof, variant, seed)
     tools = tool_specs(env)
+    save_tools(tools)
     messages = first_messages(meta, max_turns)
 
     def decide(turn: int):
@@ -286,6 +287,18 @@ def report(step, prof: Profiler, model: str, agent: str,
 def _plain(x):
     """SDK message objects, for json.dumps."""
     return x.model_dump() if hasattr(x, "model_dump") else str(x)
+
+
+def save_tools(tools: list) -> None:
+    """The gym's tool schemas, once per run directory: a chat
+    template needs them to render a training example."""
+    d = os.environ.get("AOG_PROFILE_DIR")
+    if not d:
+        return
+    p = Path(d) / "tools.json"
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(tools))
 
 
 def save(summary: dict, transcript: list) -> None:

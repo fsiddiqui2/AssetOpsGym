@@ -7,6 +7,7 @@ attr() {
 }
 attr serve-sh > /opt/serve.sh
 chmod +x /opt/serve.sh
+attr hf-serve > /opt/hf_serve.py || rm -f /opt/hf_serve.py
 # serve-env: KEY=value lines for serve.sh; serve-args: one
 # `vllm serve` argument per line. Both may be absent.
 attr serve-env > /opt/serve.env || : > /opt/serve.env
@@ -18,10 +19,16 @@ command -v g++ >/dev/null || apt-get install -y -qq \
 # run again (gcp.sh serve), it replaces the running server
 systemctl stop vllm 2>/dev/null
 systemctl reset-failed vllm 2>/dev/null
-systemd-run --unit=vllm --setenv=HOME=/root \
-  -p EnvironmentFile=/opt/serve.env \
-  -p Restart=on-failure -p RestartSec=30 \
-  /opt/serve.sh "${args[@]}"
+if grep -qx 'SERVER_MODE=none' /opt/serve.env; then
+  command -v uv >/dev/null ||
+    curl -LsSf https://astral.sh/uv/install.sh |
+      UV_INSTALL_DIR=/usr/local/bin sh
+else
+  systemd-run --unit=vllm --setenv=HOME=/root \
+    -p EnvironmentFile=/opt/serve.env \
+    -p Restart=on-failure -p RestartSec=30 \
+    /opt/serve.sh "${args[@]}"
+fi
 systemctl is-active -q idle-off && exit 0
 # power off after 60 min with GPU < 5% and no ssh session
 systemd-run --unit=idle-off bash -c '

@@ -1,101 +1,153 @@
-"""LoRA on Qwen3-8B from the expert's transcripts (T12). On a GPU
-host with 80 GB (A100/H100):
+"""LoRA / QLoRA SFT and RFT continuation on Qwen3-8B (T12).
+
+Standalone (stdlib + torch + transformers + peft), so it runs on
+any 80 GB pod (or a 40 GB A100 with --qlora):
 
     python t12/train_lora.py --data sft.jsonl --out lora --check
     python t12/train_lora.py --data sft.jsonl --out lora
-    python t12/train_lora.py --data sft.jsonl --out x --probe lora
+    python t12/train_lora.py --data rft.jsonl --out lora_rft \\
+      --init-adapter lora --epochs 1 --lr 3e-5
 
-Serve the result with thinking ON (no --default-chat-template-kwargs
-'{"enable_thinking": false}'): that is how it was trained.
+Default (--thinking off) trains and exports qwen3_keep_think.jinja
+inside --out so every assistant turn keeps its prefilled empty
+<think></think> block across history, matching Qwen3's non-thinking
+serving prior on turn 1 and multi-turn history on turns 2+. Serve:
 
-Each line of sft.jsonl (t12/build_sft.py) is one 60-day episode of
-the tool loop's conversation. It is rendered with Qwen3's own chat
-template and the gym's tool schemas, as vLLM renders the tool
-loop's requests, with thinking on and no think blocks (see render()). Only the assistant turns are trained on:
-what the expert said, the tools it called and their arguments,
-each up to and including <|im_end|>. The tool results, the system
-prompt and the budget lines are context.
-
-A 60-day episode is ~25-35k tokens, so: batch 1, gradient
-checkpointing, and the loss computed over the trained positions
-only, in chunks, so the 152k-word logits never exist for the whole
-sequence at once. --check renders the first example, prints its
-length and the start of each trained span, and exits.
+    vllm serve Qwen/Qwen3-8B --enable-lora --max-lora-rank 16 \\
+      --lora-modules expert=/path/to/lora \\
+      --chat-template /path/to/lora/qwen3_keep_think.jinja \\
+      --default-chat-template-kwargs '{"enable_thinking": false}'
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import time
-
-import torch
-import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
+from pathlib import Path
 
 OPEN = "<|im_start|>assistant\n"
+THINK = "<think>\n\n</think>\n\n"
 END = "<|im_end|>"
+CONDITION = "loop.last or (not loop.last and reasoning_content)"
+TEMPLATE_FILE = "qwen3_keep_think.jinja"
+STATE_FILE = "train_state.json"
+OPT_FILE = "trainer_state.pt"
 
 
-def render(tok, ex: dict) -> tuple[str, list[tuple[int, int]]]:
-    """The episode's text and the (start, end) character spans to
-    train on: each assistant turn's body through <|im_end|>.
+def resume_slice(order: list[int], start_step: int,
+                 accum: int) -> list[int]:
+    """Remaining micro-step indices when resuming after start_step."""
+    return order[start_step * accum:]
 
-    Rendered with thinking ON and no think blocks anywhere, which is
-    exactly what vLLM builds for the tool loop when it serves the
-    model with thinking on: past assistant turns are plain content
-    plus <tool_call>s, and the next turn is opened with a bare
-    "<|im_start|>assistant\n". (v1 opened every turn with an empty
-    <think></think>, as thinking-off generation does, but vLLM drops
-    those from past turns, so from the second turn on the student
-    saw a history it was never trained on and stopped calling
-    tools.) check_prefixes() proves the match turn by turn."""
-    text = tok.apply_chat_template(ex["messages"], tools=ex["tools"],
-                                   tokenize=False, enable_thinking=True)
-    if "<think>" in text:
-        raise ValueError("a think block in the rendered episode")
+
+def write_state(out: Path, step: int, steps: int,
+                thinking: bool) -> None:
+    (out / STATE_FILE).write_text(json.dumps({
+        "step": step, "steps": steps, "thinking": thinking}))
+
+
+def read_state(out: Path) -> dict | None:
+    p = out / STATE_FILE
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def save_checkpoint(out: Path, step: int, steps: int,
+                    thinking: bool, model, tok, opt, sched,
+                    tpl: str | None) -> None:
+    import torch
+    out.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(out))
+    tok.save_pretrained(str(out))
+    if tpl is not None:
+        (out / TEMPLATE_FILE).write_text(tpl)
+    write_state(out, step, steps, thinking)
+    torch.save({"step": step, "opt": opt.state_dict(),
+                "sched": sched.state_dict()}, out / OPT_FILE)
+
+
+def patch_template(tpl: str) -> str:
+    if tpl.count(CONDITION) != 1:
+        raise ValueError("unexpected Qwen3 chat_template shape")
+    return tpl.replace(CONDITION, "true")
+
+
+def template_for(tok, thinking: bool) -> str | None:
+    return None if thinking else patch_template(tok.chat_template)
+
+
+def render(tok, ex: dict,
+           thinking: bool = False) -> tuple[str, list[tuple[int, int]]]:
+    """Episode text and (start, end) character spans to train on.
+
+    With thinking=False (default), uses the patched Qwen3 template
+    so every assistant turn opens with OPEN + THINK; because vLLM's
+    generation prompt prefills OPEN + THINK before sampling, each
+    trained span starts right after OPEN + THINK and ends after END.
+    """
+    tpl = template_for(tok, thinking)
+    text = tok.apply_chat_template(
+        ex["messages"], tools=ex["tools"], tokenize=False,
+        enable_thinking=thinking, chat_template=tpl)
+    prefix = OPEN if thinking else OPEN + THINK
+    if thinking and "<think>" in text:
+        raise ValueError("think block in thinking=True render")
     spans, i = [], 0
     while True:
         j = text.find(OPEN, i)
         if j < 0:
             break
+        if not text.startswith(prefix, j):
+            raise ValueError(f"turn at {j} missing {prefix!r}")
         k = text.find(END, j)
-        spans.append((j + len(OPEN), k + len(END)))
+        spans.append((j + len(prefix), k + len(END)))
         i = k + len(END)
     return text, spans
 
 
-def prompt_at(tok, ex: dict, i: int, thinking: bool = True) -> str:
-    """What vLLM sends the model before message i (an assistant
-    turn): the conversation so far plus the generation prompt."""
-    return tok.apply_chat_template(ex["messages"][:i], tools=ex["tools"],
-                                   tokenize=False,
-                                   add_generation_prompt=True,
-                                   enable_thinking=thinking)
+def prompt_at(tok, ex: dict, i: int,
+              thinking: bool = False) -> str:
+    """Exact prompt vLLM sends before assistant message i."""
+    tpl = template_for(tok, thinking)
+    return tok.apply_chat_template(
+        ex["messages"][:i], tools=ex["tools"], tokenize=False,
+        add_generation_prompt=True, enable_thinking=thinking,
+        chat_template=tpl)
 
 
-def check_prefixes(tok, ex: dict) -> int:
-    """Every assistant turn's inference prompt must be exactly the
-    training text up to that turn's span. Returns turns checked."""
-    text, spans = render(tok, ex)
+def check_prefixes(tok, ex: dict,
+                   thinking: bool = False) -> int:
+    """Verify both string and token-ID prefix parity on every
+    assistant turn."""
+    text, spans = render(tok, ex, thinking)
+    full_ids = tok(text, add_special_tokens=False)["input_ids"]
     turns = [n for n, m in enumerate(ex["messages"])
              if m["role"] == "assistant"]
-    assert len(turns) == len(spans), (len(turns), len(spans))
+    if len(turns) != len(spans):
+        raise AssertionError((len(turns), len(spans)))
     for n, (s0, _) in zip(turns, spans):
-        p = prompt_at(tok, ex, n)
+        p = prompt_at(tok, ex, n, thinking)
         if text[:s0] != p:
             at = next((c for c, (x, y) in enumerate(zip(text, p))
                        if x != y), min(len(text), len(p)))
             raise AssertionError(
-                f"turn at message {n}: prompt and training text differ "
-                f"at char {at}:\n train: {text[at - 80:at + 80]!r}\n"
+                f"turn {n}: char mismatch at {at}:\n"
+                f" train: {text[at - 80:at + 80]!r}\n"
                 f" infer: {p[at - 80:at + 80]!r}")
+        p_ids = tok(p, add_special_tokens=False)["input_ids"]
+        if full_ids[:len(p_ids)] != p_ids:
+            raise AssertionError(
+                f"turn {n}: BPE token boundary mismatch at end "
+                f"of prompt ({len(p_ids)} prompt tokens)")
     return len(turns)
 
 
-def encode(tok, ex: dict) -> dict:
-    text, spans = render(tok, ex)
-    enc = tok(text, return_offsets_mapping=True, add_special_tokens=False)
+def encode(tok, ex: dict, thinking: bool = False) -> dict:
+    text, spans = render(tok, ex, thinking)
+    enc = tok(text, return_offsets_mapping=True,
+              add_special_tokens=False)
     labels = [-100] * len(enc["input_ids"])
     s = 0
     for n, (a, _) in enumerate(enc["offset_mapping"]):
@@ -108,18 +160,18 @@ def encode(tok, ex: dict) -> dict:
 
 
 def probe(model, tok, rows: list[dict], thinking: bool) -> None:
-    """Greedy next turn at a few points of two episodes, as vLLM
-    would prompt it: does the model still call tools?"""
+    """Greedy next turn at 3 points of two episodes."""
+    import torch
     model.eval()
-    # training turned the KV cache off and checkpointing on; without
-    # the cache each new token would re-read the whole 38k context
     if hasattr(model, "gradient_checkpointing_disable"):
         model.gradient_checkpointing_disable()
     model.config.use_cache = True
     for ex in rows[:2]:
         turns = [n for n, m in enumerate(ex["messages"])
                  if m["role"] == "assistant"]
-        for n in (turns[0], turns[1], turns[min(4, len(turns) - 1)]):
+        picks = sorted({turns[0], turns[min(1, len(turns) - 1)],
+                        turns[min(4, len(turns) - 1)]})
+        for n in picks:
             p = prompt_at(tok, ex, n, thinking)
             ids = tok(p, return_tensors="pt",
                       add_special_tokens=False).input_ids.to("cuda")
@@ -135,17 +187,36 @@ def probe(model, tok, rows: list[dict], thinking: bool) -> None:
                 "says": said[:300]}), flush=True)
 
 
-def chunked_loss(lm_head, h: torch.Tensor, y: torch.Tensor,
-                 chunk: int = 2048) -> torch.Tensor:
-    """Mean cross-entropy over (h, y) pairs, a chunk of positions at
-    a time, recomputing each chunk's logits in backward."""
+def chunked_loss(lm_head, h, y, chunk: int = 2048):
+    """Mean cross-entropy over (h, y), recomputing logits per chunk."""
+    import torch
+    import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint
+
     def piece(hh, yy):
-        return F.cross_entropy(lm_head(hh).float(), yy, reduction="sum")
+        return F.cross_entropy(lm_head(hh).float(), yy,
+                               reduction="sum")
     total = h.new_zeros((), dtype=torch.float32)
     for a in range(0, h.shape[0], chunk):
-        total = total + checkpoint(piece, h[a:a + chunk], y[a:a + chunk],
-                                   use_reentrant=False)
+        total = total + checkpoint(
+            piece, h[a:a + chunk], y[a:a + chunk],
+            use_reentrant=False)
     return total / max(1, h.shape[0])
+
+
+def load_base(model_name: str, qlora: bool):
+    import torch
+    from transformers import AutoModelForCausalLM
+    qcfg = None
+    if qlora:
+        from transformers import BitsAndBytesConfig
+        qcfg = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16)
+    return AutoModelForCausalLM.from_pretrained(
+        model_name, dtype=torch.bfloat16, quantization_config=qcfg,
+        attn_implementation="sdpa", device_map={"": 0})
 
 
 def main():
@@ -153,35 +224,46 @@ def main():
     p.add_argument("--data", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--model", default="Qwen/Qwen3-8B")
+    p.add_argument("--thinking", choices=("off", "on"),
+                   default="off",
+                   help="off = keep_think template (recommended)")
+    p.add_argument("--init-adapter", default=None,
+                   help="continue training from a saved LoRA dir")
+    p.add_argument("--resume", action="store_true",
+                   help="resume from --out checkpoint if present")
+    p.add_argument("--save-every", type=int, default=10,
+                   help="save checkpoint to --out every N steps")
+    p.add_argument("--qlora", action="store_true",
+                   help="4-bit NF4 base weights (~30 GB on 40 GB GPU)")
     p.add_argument("--max-len", type=int, default=40960)
     p.add_argument("--epochs", type=float, default=2.0)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--accum", type=int, default=8)
     p.add_argument("--rank", type=int, default=16)
     p.add_argument("--check", action="store_true",
-                   help="render, prove the prompts match, and exit")
+                   help="render, prove prompts match, and exit")
     p.add_argument("--probe", metavar="ADAPTER",
-                   help="load this LoRA, generate a few next turns, exit")
-    p.add_argument("--probe-thinking", choices=("on", "off"),
-                   default="on", help="--probe's generation prompt")
+                   help="load this LoRA, probe 3 turns, and exit")
     a = p.parse_args()
+    thinking = a.thinking == "on"
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model)
     rows = [json.loads(line) for line in open(a.data)]
     if a.probe:
         from peft import PeftModel
-        base = AutoModelForCausalLM.from_pretrained(
-            a.model, dtype=torch.bfloat16, device_map={"": 0})
+        base = load_base(a.model, a.qlora)
         probe(PeftModel.from_pretrained(base, a.probe), tok, rows,
-              a.probe_thinking == "on")
+              thinking)
         return
-    checked = sum(check_prefixes(tok, r)
+
+    checked = sum(check_prefixes(tok, r, thinking)
                   for r in rows[:5 if a.check else 1])
-    print(f"prompts match the training text on {checked} turns")
+    print(f"prompts match training text & tokens on {checked} turns "
+          f"(thinking={a.thinking})")
     data, skipped = [], 0
     for r in rows:
-        e = encode(tok, r)
+        e = encode(tok, r, thinking)
         if len(e["input_ids"]) > a.max_len:
             skipped += 1
             continue
@@ -190,51 +272,70 @@ def main():
     trained = sum(sum(x != -100 for x in e["labels"]) for e in data)
     print(json.dumps({
         "episodes": len(data), "skipped_too_long": skipped,
+        "thinking": a.thinking, "qlora": a.qlora,
+        "init_adapter": a.init_adapter,
         "tokens_median": lens[len(lens) // 2] if lens else 0,
         "tokens_max": lens[-1] if lens else 0,
         "trained_tokens": trained,
         "trained_share": round(trained / max(1, sum(lens)), 3)}))
     if a.check:
         e = data[0]
-        assert "<think>" not in e["text"]
-        print(f"--- {len(e['spans'])} trained spans; the first three:")
+        print(f"--- {len(e['spans'])} trained spans; first three:")
         for s0, s1 in e["spans"][:3]:
             print(repr(e["text"][max(0, s0 - 60):s0]), "|>>",
-                  repr(e["text"][s0:min(s1, s0 + 300)]))
-        print("--- the text right before the first span:")
-        print(e["text"][e["spans"][0][0] - 400:e["spans"][0][0]])
+                  repr(e["text"][s0:min(s1, s0 + 260)]))
         return
 
-    from peft import LoraConfig, get_peft_model
-    model = AutoModelForCausalLM.from_pretrained(
-        a.model, dtype=torch.bfloat16, attn_implementation="sdpa",
-        device_map={"": 0})
-    model.config.use_cache = False
-    model.gradient_checkpointing_enable(
+    import torch
+    from peft import LoraConfig, PeftModel, get_peft_model
+    out_dir = Path(a.out)
+    prev = read_state(out_dir) if a.resume else None
+    adapter = str(out_dir) if prev else a.init_adapter
+    base = load_base(a.model, a.qlora)
+    base.config.use_cache = False
+    base.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.enable_input_require_grads()
-    model = get_peft_model(model, LoraConfig(
-        r=a.rank, lora_alpha=2 * a.rank, lora_dropout=0.05,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
-                        "gate_proj", "up_proj", "down_proj"],
-        task_type="CAUSAL_LM"))
+    base.enable_input_require_grads()
+    if adapter:
+        model = PeftModel.from_pretrained(
+            base, adapter, is_trainable=True)
+    else:
+        model = get_peft_model(base, LoraConfig(
+            r=a.rank, lora_alpha=2 * a.rank, lora_dropout=0.05,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                            "gate_proj", "up_proj", "down_proj"],
+            task_type="CAUSAL_LM"))
     model.print_trainable_parameters()
-    inner = model.base_model.model  # Qwen3ForCausalLM
+    inner = model.base_model.model
     params = [q for q in model.parameters() if q.requires_grad]
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
     steps = max(1, int(len(data) * a.epochs) // a.accum)
     warm = max(1, steps // 20)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(
-        (s + 1) / warm, 0.5 * (1 + torch.cos(torch.tensor(
-            3.14159 * max(0, s - warm) / max(1, steps - warm))).item())))
+        (s + 1) / warm, 0.5 * (1 + math.cos(
+            math.pi * max(0, s - warm)
+            / max(1, steps - warm)))))
+    start_step = 0
+    if prev:
+        start_step = int(prev["step"])
+        opt_pt = out_dir / OPT_FILE
+        if opt_pt.exists():
+            ckpt = torch.load(opt_pt, map_location="cpu",
+                              weights_only=True)
+            opt.load_state_dict(ckpt["opt"])
+            sched.load_state_dict(ckpt["sched"])
+        print(f"resuming from step {start_step}/{steps}",
+              flush=True)
     g = torch.Generator().manual_seed(0)
-    order = []
+    order: list[int] = []
     while len(order) < steps * a.accum:
         order += torch.randperm(len(data), generator=g).tolist()
     order = order[:steps * a.accum]
+    remaining = resume_slice(order, start_step, a.accum)
+    tpl = template_for(tok, thinking)
     model.train()
     t0, run = time.time(), 0.0
-    for n, idx in enumerate(order):
+    for n, idx in enumerate(remaining):
         e = data[idx]
         ids = torch.tensor([e["input_ids"]], device="cuda")
         y = torch.tensor(e["labels"][1:], device="cuda")
@@ -248,18 +349,23 @@ def main():
             opt.step()
             sched.step()
             opt.zero_grad(set_to_none=True)
-            step = (n + 1) // a.accum
+            step = start_step + (n + 1) // a.accum
+            mem = torch.cuda.max_memory_allocated() / 2**30
             print(json.dumps({
                 "step": step, "of": steps, "loss": round(run, 4),
                 "lr": sched.get_last_lr()[0],
                 "min": round((time.time() - t0) / 60, 1),
-                "mem_gb": round(torch.cuda.max_memory_allocated() / 2**30,
-                                1)}), flush=True)
+                "mem_gb": round(mem, 1)}), flush=True)
+            if a.save_every > 0 and step % a.save_every == 0:
+                save_checkpoint(out_dir, step, steps, thinking,
+                                model, tok, opt, sched, tpl)
+                print(f"checkpoint saved at step {step}",
+                      flush=True)
             run = 0.0
-    model.save_pretrained(a.out)
-    tok.save_pretrained(a.out)
+    save_checkpoint(out_dir, steps, steps, thinking, model, tok,
+                    opt, sched, tpl)
     print("saved", a.out)
-    probe(model, tok, rows, thinking=True)
+    probe(model, tok, rows, thinking=thinking)
 
 
 if __name__ == "__main__":
