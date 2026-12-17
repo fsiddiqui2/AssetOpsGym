@@ -1,0 +1,18 @@
+# Whitelist: only what the image build reads. Keeps .venv,
+# .worktrees, outputs, wandb, runs and Chiller_Data (licensed
+# data) out of the build context.
+*
+!pyproject.toml
+!uv.lock
+!openenv.yaml
+!*.py
+!server/
+!infra/docker-entrypoint.sh
+**/__pycache__
+**/*.pyc
+.venv
+.worktrees
+outputs
+wandb
+runs
+Chiller_Data

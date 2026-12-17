@@ -46,6 +46,14 @@ run = "uv run python -m assetopsgym.rollouts"
 description = "admission-anchor table"
 run = "uv run python -m assetopsgym.baselines"
 
+[tasks.docker-build]
+description = "the one-container image (CouchDB + gym + AOB servers)"
+run = "docker build -t openenv-assetopsgym ."
+
+[tasks.docker-run]
+description = "the image on :8000 (MAX_CONCURRENT_ENVS, PORT)"
+run = "docker run --rm -p ${PORT:-8000}:${PORT:-8000} -e PORT=${PORT:-8000} -e MAX_CONCURRENT_ENVS=${MAX_CONCURRENT_ENVS:-4} openenv-assetopsgym"
+
 [tasks.validate]
 run = "uv run openenv validate . --level static"
 
