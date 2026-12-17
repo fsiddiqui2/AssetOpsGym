@@ -154,8 +154,13 @@ def export_profile(prof, out: Path) -> None:
 
 def train(data_path: str, model_name: str, out: Path,
           commit: Callable[[], None], steps_cap: int, accum: int,
-          epochs: float, lr: float, rank: int, probe: bool) -> dict:
-    from peft import LoraConfig, get_peft_model
+          epochs: float, lr: float, rank: int, probe: bool,
+          resume: Path | None = None, done: int = 0) -> dict:
+    """resume: an adapter saved after step `done`. Continues its
+    data order and LR schedule; AdamW's moments start at zero
+    (they were not saved)."""
+    from peft import (LoraConfig, get_peft_model, load_peft_weights,
+                      set_peft_model_state_dict)
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     out.mkdir(parents=True, exist_ok=True)
@@ -191,6 +196,13 @@ def train(data_path: str, model_name: str, out: Path,
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
                         "gate_proj", "up_proj", "down_proj"],
         task_type="CAUSAL_LM"))
+    if resume:
+        r = set_peft_model_state_dict(
+            model, load_peft_weights(str(resume), device="cuda"))
+        assert not r.unexpected_keys, r.unexpected_keys
+        b = [q for n, q in model.named_parameters() if "lora_B" in n]
+        assert all(q.any() for q in b), "adapter not loaded"
+        print(f"resumed {resume} after step {done}", flush=True)
     inner = model.base_model.model
     params = [q for q in model.parameters() if q.requires_grad]
     n_lora = sum(q.numel() for q in params)
@@ -199,9 +211,12 @@ def train(data_path: str, model_name: str, out: Path,
     if steps_cap:
         steps = min(steps, steps_cap)
     warm = max(1, steps // 20)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(
-        (s + 1) / warm, 0.5 * (1 + torch.cos(torch.tensor(
-            3.14159 * max(0, s - warm) / max(1, steps - warm))).item())))
+
+    def scale(s: int) -> float:
+        return min((s + 1) / warm, 0.5 * (1 + torch.cos(torch.tensor(
+            3.14159 * max(0, s - warm) / max(1, steps - warm))).item()))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: scale(s + done))
     g = torch.Generator().manual_seed(0)
     order: list[int] = []
     while len(order) < steps * accum:
@@ -224,7 +239,7 @@ def train(data_path: str, model_name: str, out: Path,
     model.train()
     t0, run, peak = time.time(), 0.0, 0
     last[0] = time.time()
-    for n, idx in enumerate(order):
+    for n, idx in enumerate(order[done * accum:], done * accum):
         e = data[idx]
         profiled = 0 <= p_warm < n <= p_warm + 2
         if n == p_warm >= 0:
@@ -302,7 +317,8 @@ def train(data_path: str, model_name: str, out: Path,
     log.close()
     smi.terminate()
     res = {**stats, "steps": steps, "accum": accum,
-           "micro_batches": len(order), "lora_params": n_lora,
+           "micro_batches": len(order), "resumed_after_step": done,
+           "lora_params": n_lora,
            "render_s": round(t_render, 1), "load_s": round(t_load, 1),
            "train_s": round(train_s, 1),
            "weights_gb": gb(after_load), "peak_alloc_gb": gb(peak),

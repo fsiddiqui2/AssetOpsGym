@@ -6,9 +6,10 @@ supervised fine-tuning on expert transcripts can teach the plain tool loop that 
 harness at test time.
 
 **Short answer: not yet.** The teacher is strong (0.87 on the test seeds), but both LoRA
-students failed at test time, for train/serve chat-template mismatches that we diagnosed. The
-fix for the first student (`t12/keep_think.py`) is written and verified but was not evaluated:
-the pod became unreachable from our machine before the run.
+students failed at test time, with train/serve chat-template mismatches that we diagnosed. We
+then retrained v1 and served it with the fix (`t12/keep_think.py`): the prompts now match the
+training text, and the student **still scores at the do-nothing level (-0.11)**. The template
+mismatch was real but was not the only cause (see "v1 retrained" below).
 
 ## Pipeline
 
@@ -31,6 +32,7 @@ trained tokens (28% of all tokens). Training: one A100 SXM 80 GB, 41 steps, 119 
 | drift_check rule, 24 h checks (T9) | 100 | 0.88 | 74/100 | 0 | horizon | 0 |
 | base Qwen3-8B tool loop, 40k window | 30 | -0.10 | 3/30 | 3 | no tool calls 13, turn limit 10, context full 7 | 824k |
 | **LoRA v1** | 30 | **-0.13** | 3/30 | 4 | no tool calls 30 | 59k |
+| **LoRA v1 retrained + template fix** | 30 | **-0.11** | 3/30 | 4 | no tool calls 27, context full 3 | 86k |
 | LoRA v2 | 1 of 30 | (-1.0) | - | - | context full; 29 lost to proxy errors | - |
 
 Per scenario, the LoRA v1 student matches the base model almost exactly (both at the do-nothing
@@ -54,10 +56,40 @@ pattern); the teacher's only weak scenario is cw_parts_wait (-0.20: a 48 h parts
    turn was never learned: with thinking on, Qwen3's prior to open with `<think>` competes with
    the target on every turn. In evaluation it wrote its own plan and called
    `sensor_coverage` + all-sensor `sensor_stats` repeatedly until the context filled.
-3. **Unevaluated fix.** `t12/keep_think.py` patches one condition in Qwen3's template so every
+3. **The fix.** `t12/keep_think.py` patches one condition in Qwen3's template so every
    assistant turn keeps its empty think block, then proves turn by turn that each prompt vLLM
    builds with it (thinking off) equals v1's training text. Serving v1 with it removes the v1
-   mismatch without retraining. The run was set up but not completed (see Limitations).
+   mismatch. Evaluated on a retrained v1, next section.
+
+## v1 retrained and served with the fix (Dec 17)
+
+Same recipe and data, on Modal (`t12/modal_train.py`, profile in `t12/PROFILE.md`). The run was cut
+off at step 38 of 41 and finished from its step-30 adapter with a fresh optimizer state; losses on
+the repeated steps agree to within 0.001. Served by `t12/modal_serve.py` (vLLM 0.33.0), same 30 test
+episodes (seeds 2000-2002), temperature 0. Score -0.11; do-nothing scores -0.06 on the same episodes.
+
+What was ruled out:
+- **Template:** all 3,280 assistant turns of the training data render identically with the fixed
+  template (3,116 differ with the stock one), and vLLM's own tokens matched on the 3 turns checked.
+- **Adapter loading:** the training loss measured through vLLM is 0.001-0.008 per turn on the first
+  four turns of two episodes, in line with training.
+- **Given the expert's history, it does call tools:** right after training it called them on all 6
+  probed turns, including days 3 and 12.
+
+What goes wrong is the student's own history:
+- **Turn 1 is wrong in 30 of 30 episodes.** The expert opens every episode with the same 14 calls.
+  The student skips the rule `high_kw_per_ton`, invents `power_while_on`, and makes 18-22 calls. At
+  that point the right rule has only ~26% probability, so greedy decoding never picks it.
+- **Turn 2 has no tool call in 24 of 30.** It mostly writes "Advancing 72 h." and stops without the
+  call. 20 episodes ended after 3 simulated days. The longest got to day 54.
+- A mean loss of 0.009 hides this: a few wrong tokens on turn 1 are enough, because every later turn
+  was only ever trained after a perfect turn 1.
+
+Not tried: more weight or epochs on turn 1; training on histories with mistakes in them (DAgger
+style); forcing a tool call at serving time.
+
+One difference from training remains: the description of `asset_detail` lacks one sentence (an older
+AssetOpsBench checkout). Turn 1 goes wrong in the same way with the training tools.
 
 ## Findings
 
@@ -77,9 +109,9 @@ pattern); the teacher's only weak scenario is cw_parts_wait (-0.20: a 48 h parts
 
 ## Limitations
 
-- The LoRA adapters were not kept: the pod was lost to a connectivity failure before they were
-  downloaded. They are reproducible: `t12/build_sft.py` on `runs/t12_expert_v2` and
-  `t12/train_lora.py` (seed 0).
+- The first v1 and v2 adapters were not kept: the pod was lost to a connectivity failure before they
+  were downloaded. The retrained v1 is at
+  https://huggingface.co/fsiddiqui2/qwen3-8b-assetopsgym-t12-lora.
 - v2 was evaluated on one episode only; the rest failed on RunPod proxy 405/504 errors caused by
   its runaway, very long requests.
 - Student evaluations use 3 test seeds (30 episodes); the teacher uses 10 (100 episodes).
@@ -94,4 +126,7 @@ python t12/build_sft.py runs/t12_expert_v2 --min-score 0.5 -o sft.jsonl
 # on an 80 GB GPU
 python t12/train_lora.py --data sft.jsonl --out lora --check   # proves prompt == training text
 python t12/train_lora.py --data sft.jsonl --out lora
+# v1 + template fix, on Modal (SFT_DATA, VLLM_API_KEY: see each file)
+modal run --detach t12/modal_train.py
+ADAPTER=full/adapter modal deploy t12/modal_serve.py
 ```

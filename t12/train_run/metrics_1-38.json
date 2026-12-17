@@ -1,0 +1,26 @@
+{
+  "episodes": 164,
+  "tokens_median": 38349,
+  "tokens_max": 38485,
+  "tokens_total": 6264929,
+  "trained_tokens": 1755576,
+  "status": "cancelled during step 39",
+  "steps_planned": 41,
+  "steps": 38,
+  "accum": 8,
+  "micro_batches": 309,
+  "last_saved_adapter_step": 30,
+  "lora_params": 43646976,
+  "render_s": null,
+  "load_s": null,
+  "train_s": 7206.4,
+  "weights_gb": 15.42,
+  "peak_alloc_gb": 43.06,
+  "max_reserved_gb": 56.74,
+  "torch": "2.13.0+cu129",
+  "gpu": "A100 80GB",
+  "profile_window": [
+    14,
+    15
+  ]
+}
