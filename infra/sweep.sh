@@ -22,6 +22,8 @@ CONTEXT=${CONTEXT:-40960}
 LEVELS=${LEVELS:-1 4 8 12 16}  # episodes at once
 REPS=${REPS:-3}
 SEED0=${SEED0:-1000}  # development seeds; 2000 for the test set
+EPS_N1=${EPS_N1:-10}  # episodes per batch at N=1
+EPS_BATCH=${EPS_BATCH:-20}  # episodes per batch at N>1
 OUT=${OUT:-outputs/final}
 # a command that prints the server's GPU_LOG (serve.sh), e.g.
 # "ssh insomnia cat AssetOpsGym/gpu-123.csv"; unset, the batch
@@ -92,8 +94,11 @@ case ${1:-} in
         # one at a time on the default server is the baseline
         tag=optimized
         [ "$n" = 1 ] && [ "$CONFIG" = default ] && tag=baseline
-        # 10 episodes one at a time take as long as 20 at four
-        eps=20; [ "$n" = 1 ] && eps=10
+        eps=$EPS_BATCH; [ "$n" = 1 ] && eps=$EPS_N1
+        # fewer episodes than streams never reaches N at once
+        [ "$eps" -ge "$n" ] || {
+          echo "$eps episodes < $n streams: raise EPS_BATCH"
+          exit 1; }
         batch "envs$n-rep$rep" "$tag" "$n" "$eps" "rep$rep"
       done
     done ;;

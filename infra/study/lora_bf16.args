@@ -1,0 +1,11 @@
+--max-model-len
+40960
+--enable-lora
+--max-lora-rank
+16
+--lora-modules
+expert=/opt/lora
+--chat-template
+/opt/lora/qwen3_keep_think.jinja
+--default-chat-template-kwargs
+{"enable_thinking": false}

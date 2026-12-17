@@ -42,7 +42,8 @@ from openai import OpenAI
 
 from assetopsgym import AssetOpsGymEnv
 from assetopsgym.agent import (begin, drive, first_messages,
-                               make_client, report, tool_specs)
+                               make_client, report, save_tools,
+                               tool_specs)
 from assetopsgym.profiling import Profiler
 from assetopsgym.verifier import (Candidate, candidate, decides,
                                   distinct, judge, vote)
@@ -158,6 +159,7 @@ def run_episode(env, llm: OpenAI, model: str, variant: str | None,
     meta = begin(env, prof, variant, seed)
     prof.meta["config"] = asdict(config)
     tools = tool_specs(env)
+    save_tools(tools)
     messages = first_messages(meta, max_turns)
 
     def decide(turn: int):

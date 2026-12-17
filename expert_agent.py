@@ -47,8 +47,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from assetopsgym.agent import (begin, drive, first_messages, report,
-                               tool_specs)
+from assetopsgym.agent import (begin, drive, first_messages,
+                               report, save_tools, tool_specs)
 from assetopsgym.checkin import HISTORY_DAYS, _iso, parse_time
 from assetopsgym.drift_check_agent import (WATCH, baseline, projection,
                                            readings, zscores)
@@ -392,18 +392,6 @@ def run_episode(env, llm, model: str, variant: str | None,
     step = drive(env, prof, messages, max_turns, script, meta)
     prof.meta["decisions"] = script.decisions
     return report(step, prof, model, config.label, messages)
-
-
-def save_tools(tools: list) -> None:
-    """The gym's tool schemas, once per run directory: the chat
-    template needs them to render a training example."""
-    d = os.environ.get("AOG_PROFILE_DIR")
-    if not d:
-        return
-    p = Path(d) / "tools.json"
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(tools))
 
 
 def make_client():
