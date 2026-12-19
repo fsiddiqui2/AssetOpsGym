@@ -1,195 +1,329 @@
-# AssetOpsGym (MVP)
+# HPML Final Project: AssetOpsGym (Profiling and Optimizing Closed-Loop LLM Agent Rollouts for Industrial Asset Operations)
 
-An [OpenEnv](https://github.com/openenv/OpenEnv) environment where an LLM agent runs a degrading chiller for 60 simulated days through the real [AssetOpsBench](https://github.com/IBM/AssetOpsBench) MCP servers. It is scored, FDE-Gym style, on what happened to the plant. Team 33, HPML Fall 2026, project Dhaval_1.
+> **Course:** COMS 6998 High Performance Machine Learning, Columbia University
+> **Semester:** Fall 2026
+> **Instructor:** Dr. Kaoutar El Maghraoui
 
-## How an episode works
+---
 
-- **Clock.** The world is frozen between tool calls. Only `advance_time(hours)` (0.25–168 h) moves it. Reads are free.
-- **Data.** Telemetry for Chiller 6 (AssetOpsBench sensor names, 15-minute rows) lands in this episode's own CouchDB as time advances. The database only ever holds the past.
-- **Tools.**
-  - AssetOpsBench IoT tools: `history`, `sensor_stats`, `latest_reading`, …
-  - AssetOpsBench work-order reads: `get_workorder`, `list_workorders`, `get_failure_codes` (its WO server runs with `AOB_READONLY=1`).
-  - Gym tools (in-process): `current_time`, `advance_time`, `finish`, the alert tools `list_alerts`, `acknowledge_alert`, `suppress_alert`, and the work-order writes: `create_work_order` (one call, failure code optional), `investigate`, `escalate` (to priority 1), `defer` (visit later, target moves with it), `assign_technician` (instead of the planner's pick), and AssetOpsBench's `update_workorder` and `cancel_workorder` (its names, arguments and result shape). The gym also implements AssetOpsBench's `generate_work_order`; `openenv.yaml` leaves it out of the agent's list. A wrong asset, an unknown failure code or an edit after the technician arrived comes back as `{"error", "error_code"}`.
-  - The list the agent sees is `declared_tools` in `openenv.yaml`; the environment refuses to boot if its tools differ.
-- **Faults.** One latent fault per faulty variant grows from its onset until the chiller trips. Its primary sensor:
-  - condenser flow restriction: condenser water flow
-  - refrigerant leak: evaporator approach
-  - compressor wear: % loaded vs tonnage
-- **Alerts.** The building management system raises operator alarms (fixed threshold held 2–3 h, late; 7 rules, 2 of them from AssetOpsBench's chiller rules) and analytics alerts (rule metric 3σ above its own last 24 h; about 1.5 a day when healthy, 3.7 with blips; they carry no fault signal). The agent can acknowledge an alert or suppress (shelve) a rule for up to 168 h; shelved alerts are recorded but hidden, so shelving the fault's rule hides its alarm. A scenario can make one rule's transmitter chatter (`chatter_rule`, `chatter_per_day`, `chatter_start_day`, `chatter_end_day`): its reading spikes 15% past the alarm limit on that share of ticks and each spike raises an operator alarm at once, with no hold. `investigate("sensors")` finds the transmitter and a `CH-SENSOR` repair ends the chatter; neither is a false dispatch, and the score does not charge that inspection, so repairing the transmitter scores the same as ignoring it.
-- **Maintenance.** The planner approves the agent's work orders and a technician comes. Technicians may not show up (the visit slips a day, and editing the order does not win the day back), and the compressor job waits 48 h for parts. The technician does the work named by the failure code. `investigate(subsystem)` opens an inspection order instead: a visit that repairs nothing, leaves the chiller running, and reports the fault and its failure code only if the fault is in that subsystem and has grown past severity 0.15 (about where its primary sensor has moved 3σ). The work-order documents in CouchDB are a fold over the ledger's events, rewritten after every write and every `advance_time`; AssetOpsBench's WO server reads them.
-- **Ledger.** Every cost, downtime span, failure, alert and work-order transition is a typed event (`schemas.LedgerEvent`) in `Sim.events`; the score's totals and the proposal's five KPIs (downtime, missed failures, false dispatches, alert load, SLA breaches) are folds over it, as is the count of inspection visits, which are not false dispatches.
-- **Crew.** A scenario names its technicians, their skills and travel time. A job nobody on the crew can do waits 48 h for a contractor. Arriving later than the priority's response target is an SLA breach.
-- **Ending.** At day 60 or on `finish()`, the final `step()` observation carries `reward` = score and `metadata.result`, which has the score's terms and references, costs, failure prevented, false dispatches, detection delay and the KPIs.
+## Team Information
 
-## Score
+- **Team ID:** 33
+- **Team Name (optional):** AssetOpsGym
+- **Members:**
+  - Farhaan Siddiqui (fs2872, GitHub: [@fsiddiqui2](https://github.com/fsiddiqui2)): profiling harness, parallel rollout runner, LoRA corrections round
+  - Rohan Timmaraju (rt2970, GitHub: [@r-timmaraju](https://github.com/r-timmaraju)): GCP A100 automation, FP8 optimization, serving studies and kernel profiling, W&B report
+  - Eusebiu-Rares Balasescu (eb3591, GitHub: [@Euraba](https://github.com/Euraba)): gym environment (OpenEnv server, chiller simulator, alerts, work orders), vLLM serving on GCP, W&B setup
+  - Astrid Teo (st3750, GitHub: [@astridteo-gif](https://github.com/astridteo-gif)): scenario suite and scoring, agent harness and evaluation, per-agent profiling
 
-The score is the scenario sheet's seven weighted event terms, in downtime-hour equivalents:
+### Contribution Statements
 
-| term | weight |
-|---|---|
-| unplanned downtime | 1 per hour |
-| failure (the chiller trips) | 24 |
-| false dispatch (a mechanical visit nothing called for) | 4 |
-| acknowledgement | 0.005 |
-| investigation (an inspection visit, except of the sensors once a chatter has begun) | 0.5 |
-| unaddressed fault | 12 |
-| SLA breach the agent could have prevented | 2 |
+- **Farhaan Siddiqui:** I built the span profiler and the parallel rollout runner (`profiling.py`, `rollouts.py`) that every measurement in this project uses, and worked on the scenario suite and score (`server/scenarios.py`). I ran the LoRA corrections round that took the tool-loop agent from −0.11 to 0.79 on the same 30 test episodes. I led the measurement and the LoRA optimization/training.
+- **Rohan Timmaraju:** I automated the A100 serving VM on GCP (`infra/gcp.sh`, `infra/serve.sh`, `infra/study/`) and ran the serving study: the concurrency sweep, the FP8 KV cache, the FlashInfer control, the Hugging Face baseline and the PyTorch Profiler and Nsight kernel traces (`infra/sweep.sh`, `infra/profile_gpu.sh`, `infra/study_table.py`, `infra/kernel_table.py`). I ran the paired score checks, including FP8 on the LoRA agent, and wrote the W&B report. I led the bottleneck, hypothesis, optimization and re-measurement steps for serving.
+- **Eusebiu-Rares Balasescu:** I built the gym environment under `server/`: the OpenEnv server, the deterministic chiller simulator, alerts, work orders and the CouchDB mirror that the unmodified AssetOpsBench servers read. I set up vLLM serving on GCP, the W&B project and the one-container Docker image. I led the baseline and the environment every rollout runs in.
+- **Astrid Teo:** I built the scenario suite and scoring, and the agent harnesses and their held-out evaluation (`drift_check_agent.py`, `search_agent.py`, `infra/t9.sh`, `T9_RESULTS.md`). I profiled where each agent's time and tokens go (`T10_RESULTS.md`), which showed the bottleneck moving from GPU serving to environment I/O under the code-assisted harness. I led the quality-validation step for agents.
+
+## Submission Links
+
+| Item | Link |
+| --- | --- |
+| GitHub repository | https://github.com/fsiddiqui2/AssetOpsGym |
+| Experiment-tracking dashboard (public) | https://forge.coreweave.com/wandb/hpml-projects/assetopsgym |
+| Final report | [`deliverables/Team33_HPML_Final_Report.pdf`](deliverables/Team33_HPML_Final_Report.pdf) |
+| Final presentation | [`deliverables/Team33_HPML_Final_Presentation.pptx`](deliverables/Team33_HPML_Final_Presentation.pptx) |
+
+The report and presentation in `deliverables/` are the same files uploaded to CourseWorks.
+
+---
+
+## 1. Problem Statement
+
+Industrial operations agents monitor equipment such as chillers and HVAC units over weeks of sensor telemetry and decide when to investigate alarms, suppress noise, or dispatch maintenance. Existing single-turn benchmarks like AssetOpsBench cannot capture this feedback loop or support closed-loop training such as imitation learning and reinforcement learning. AssetOpsGym is an OpenEnv environment that connects a deterministic 60-day chiller simulator to the unmodified AssetOpsBench MCP servers and scores agents on operational outcomes (downtime, failures, and false dispatches). Running these multi-week episodes dominates the cost of both evaluating and training agents: one zero-shot episode makes about 48 LLM requests with an average prompt length of 22.5k tokens per request, so 1,000 episodes take nearly 22 GPU-hours.
+
+We target **both** inference and training, with most of the work on **inference**: rollout throughput of Qwen3-8B serving on one A100 40 GB. The bottlenecks we set out to address are **memory bandwidth** (weight reads at one stream) and **memory capacity and bandwidth of the KV cache** (at high concurrency). We also profile and speed up the LoRA fine-tuning run that produced our best tool-loop policy.
+
+---
+
+## 2. Model and Setup
+
+- **Model:** Qwen3-8B (8.2B parameters, 16.4 GB BF16 weights), thinking off, temperature 0, 40,960-token context; a rank-16 LoRA adapter for the fine-tuned agent.
+- **Framework:** vLLM 0.32.0 with the Hermes tool-call parser for serving; OpenEnv 0.10 for the gym; PyTorch with PEFT for LoRA training; Hugging Face `generate()` as an outside reference.
+- **Dataset:** none external. The simulator generates all telemetry on the fly; the evaluation suite is ten scenarios, fully deterministic given the scenario and seed (development seeds 1000 and up, test seeds 2000–2019). The LoRA training data is 164 expert episodes generated in the gym.
+- **Changes from the upstream implementation:** none to vLLM, the model weights or AssetOpsBench. The gym is our own code; it serves the work-order writes itself and reads through the unmodified AssetOpsBench IoT and work-order MCP servers.
+- **Hardware:** serving on 1x NVIDIA A100 40 GB (GCP `a2-highgpu-1g`, CUDA 12.9, driver 580); LoRA training on 1x A100 80 GB. The gym and the client runner run on a host machine connected through an IAP tunnel.
+
+---
+
+## 3. Baseline, Bottleneck and Optimizations
+
+- **Baseline:** one episode at a time (N=1), default vLLM flags (prefix caching on, BF16 KV cache): **45.8 ± 4.3 rollouts per GPU-hour**, 50.5 generated tokens/s.
+- **Bottleneck:**
+  - **At N=1, memory bandwidth on weight reads.** vLLM decode is 78.2% of episode wall time (prefill 5.3%, environment 7.7%). Each decode pass reads nearly all 16.4 GB of weights, which takes at least 10.5 ms at the A100's 1,555 GB/s; Nsight measures 15.2 ms of kernel time per pass. Linear-layer GEMMs are 75.4% of GPU kernel time, attention 19.1%.
+  - **At high concurrency, KV-cache capacity and bandwidth.** One BF16 cached token takes 144 KiB, and the cache holds 139,552 tokens, about six conversations of 22.5k tokens. At N=16 the prefix-cache hit rate falls from 98% to 58.5–77.8%, queue wait rises to 6.7–12.1 s, and attention grows to 66–69% of kernel time at N=12. `nvidia-smi` still reports 99.5% utilization, because recomputing evicted prefixes keeps the GPU busy.
+
+| Hypothesis | Optimization | Predicted effect | Measured effect |
+| --- | --- | --- | --- |
+| H1: almost all prompt tokens are a repeated prefix, so the prefix cache is doing most of the prefill work | Turn prefix caching off (`--no-enable-prefix-caching`) as a negative control | Higher prefill latency and lower throughput at every N | 45.8 → 16.1 rollouts/GPU-h at N=1 (2.8x loss); prefill 0.09 s → 2.56 s |
+| H2: batching shares the 16.4 GB weight read across N tokens per pass | Run N ∈ {1, 4, 8, 12, 16} episodes at once | Peak near N ≈ 6–8, then KV-cache eviction slows it down | 2.6x at N=4, peak 2.8x at N=8, 2.4x at N=12, 1.2x at N=16 |
+| H3: an FP8 KV cache halves per-token cache size and read traffic | `--kv-cache-dtype fp8` (capacity 287,040 tokens, 12.8 conversations) | No queueing through N=12 | 270.1 rollouts/GPU-h at N=12 (5.9x), 252.7 tok/s (+61.2 tok/s over FlashInfer+BF16), zero queueing, SD 24.3 vs. 71.2; still 210.5 at N=16 |
+| H4: in vLLM 0.32.0 the FP8 flag also switches the attention backend to FlashInfer, and attention is two-thirds of GPU time at N=12 | Control: `--attention-backend FLASHINFER` with a BF16 KV cache at N=12 | Separates the kernel's effect from the cache precision's | 226.5 rollouts/GPU-h (4.9x; 2.03x over default at N=12), 191.5 tok/s (+66.9 tok/s over default); slowest attention kernel 6.4 ms → 3.2 ms per call |
+| LoRA training: 27% of step time is checkpoint recomputation, adapter math runs in FP32, and 37 GiB of GPU memory is unused | BF16 LoRA math; cache attention outputs during checkpointing; `torch.compile` on attention and MLP blocks | Faster steps at the same loss | 1.37x faster (1.19x and 1.11x for the first two alone); loss within 0.46% of baseline |
+
+---
+
+## 4. Results Summary
+
+Serving numbers are means over batches of the zero-shot agent on one A100 40 GB (47 batches, 835 episodes, zero errors). "W&B report" in the source column refers to the public [W&B report](https://forge.coreweave.com/wandb/hpml-projects/assetopsgym/reports/AssetOpsGym-serving:-Qwen3-8B-on-vLLM,-A100-40-GB--VmlldzoxODQ0MDIyNw==), whose charts are built directly from the logged runs.
+
+| Metric | Baseline | Optimized | Change | Source (run or file) |
+| --- | --- | --- | --- | --- |
+| Throughput (rollouts per GPU-hour) | 45.8 ± 4.3 (default, N=1) | 270.1 ± 24.3 (FP8 KV, N=12) | 5.9x | W&B report, throughput table; runs tagged `default`, `fp8` |
+| Throughput, FlashInfer with BF16 KV, N=12 | 45.8 ± 4.3 | 226.5 ± 71.2 | 4.9x | W&B report; runs tagged `flashinfer_bf16` |
+| Generated tokens per second | 50.5 ± 0.7 (default, N=1) | 252.7 ± 8.7 (FP8, N=12; 191.5 ± 53.9 FlashInfer BF16) | 5.0x (3.8x) | W&B report, throughput table |
+| KV-cache capacity (tokens) | 139,552 | 287,040 | 2.1x | vLLM start-up log; W&B report, bottleneck section |
+| GPU kernel time per forward pass, N=12 | 177 ms (default) | 34 ms (FP8) | 5.2x lower | W&B report, kernel profiles; artifacts of type `kernel-profile` |
+| Task metric: LoRA agent score, N=12, 50 test cells | 0.766 (default) | 0.758 (FP8) | −0.009, t = −0.24; 48 of 50 cells identical | W&B report, LoRA section; runs tagged `lora_corrected` |
+| Task metric: zero-shot score, 90 paired cells | −0.077 (default) | −0.149 (FP8) | −0.070, t = −2.81 | W&B report, quality section |
+| Task metric: zero-shot score, FlashInfer BF16, 20 cells | −0.071 (default) | −0.065 | +0.006, t = 1.45 | W&B report, quality section |
+| LoRA agent throughput, N=12 | 49.1 (default) | 78.4 (FP8) | 1.60x | W&B report, LoRA section |
+| Tool-loop agent score on held-out seeds | −0.06 (zero-shot) | 0.77 (LoRA, corrections round) | +0.83 | [`T9_RESULTS.md`](T9_RESULTS.md); runs tagged `lora_corrected` |
+| LoRA training time per micro-batch (A100 80 GB) | 23.3 s (1,639 tok/s) | ~17.0 s | 1.37x faster | Final report, Section IV-F |
+| LoRA training GPU kernel time per micro-batch | 22.9 s | 16.6 s | 1.38x lower | Final report, Section IV-F |
+
+Paired score differences are computed from unrounded cell means.
+
+**Measurement method:** each batch runs the ten base scenarios on seeds 1000 and 1001 (20 episodes; 10 at N=1), with at least three batches per configuration (seven for default at N=12, six for FlashInfer). Rollouts per GPU-hour is completed episodes divided by batch wall time. A span profiler logs wall time per LLM request, environment step and tool call; vLLM's Prometheus metrics give queue, prefill and decode time and the prefix-cache hit rate; `nvidia-smi` is sampled once a second. Kernel breakdowns are 45 s PyTorch Profiler and Nsight Systems windows taken two minutes into a batch, on separate server runs so profiling never distorts a throughput batch. Score checks compare the same (scenario, seed) cells and use paired t-statistics.
+
+**Headline result (one sentence):** Running 12 episodes at once with the FlashInfer attention backend and an FP8 KV cache raises Qwen3-8B rollout throughput on one A100 40 GB from 45.8 to 270.1 rollouts per GPU-hour (5.9x), with no measurable score change for our fine-tuned LoRA agent (48 of 50 test cells identical).
+
+---
+
+## 5. Repository Structure
+
+The package is flat: the repository root is the `assetopsgym` Python package.
 
 ```
-S = (C_threshold − C_agent) / (C_threshold − C_oracle)     clipped to [−1, 1], at most 0 after a failure
-S = 1 − (C_agent − C_oracle) / 20                          where the two references tie
+.
+├── README.md
+├── LICENSE
+├── pyproject.toml, uv.lock   # pinned versions used for the reported results
+├── Dockerfile                # one container: CouchDB, the gym, the AssetOpsBench servers
+├── openenv.yaml              # OpenEnv manifest and the agent's tool list
+├── server/                   # the gym: simulator, alerts, work orders, score, CouchDB mirror
+├── agent.py                  # zero-shot tool-loop agent (the serving study's workload)
+├── drift_check_agent.py, expert_agent.py, search_agent.py, memory_agent.py,
+│   reflect_agent.py, plan_execute.py, claude_agent.py   # other agents and harnesses
+├── rollouts.py               # runs N episodes at once; rollouts per GPU-hour; W&B run per batch
+├── profiling.py, profile_report.py   # span profiler and its tables
+├── infra/
+│   ├── gcp.sh, vm-startup.sh, serve.sh   # GPU VM and vLLM server
+│   ├── study/                # one .args file per reported serving configuration
+│   ├── sweep.sh              # the study's batches against one server
+│   ├── profile_gpu.sh, kernel_table.py   # PyTorch Profiler and Nsight traces
+│   ├── study_table.py        # throughput table and paired score checks
+│   ├── hf_serve.py           # Hugging Face generate() reference server
+│   └── t9.sh, t12.sh         # held-out agent evaluation; LoRA data and evaluation
+├── t12/                      # LoRA: build_sft.py, train_lora.py, keep_think.py
+├── tests/                    # anchors, simulator, tools, profiling, infra checks
+├── T9_RESULTS.md, T10_RESULTS.md, T12_RESULTS.md   # agent evaluation and profiling notes
+├── docs/environment.md       # the gym in detail: tools, score, scenarios, layout
+├── results/figures/          # figures used in this README
+└── deliverables/             # final report PDF and presentation
 ```
 
-- `C_threshold` is the plant's alarm-driven practice: a daily check that files a work order for each operator alarm that maps to a fault. It is the score's zero.
-- `C_oracle` files the right work order at fault onset (as planned work, if the fault cannot fail inside the 60 days). It is the score's one.
-- Both are the variant's means over the 20 development seeds (`scenarios.REFERENCE_SEEDS`, 1000–1019), so a variant where the threshold rule is late in only some seeds still has a gap. The test seeds are 2000–2019.
-- The references tie on a healthy chiller, and on a fault the alarm catches in time; there, 20 units of cost (five false dispatches) is a score of 0.
-- A fault is unaddressed if it can fail inside the 60 days and no order for it was filed between its onset and the latest safe time: the last moment a priority-1 order still finishes before the trip, on the planner's slowest approval and arrival.
-- A priority 1 or 2 visit for a fault that cannot fail inside the 60 days counts as a false dispatch.
-- An SLA breach is charged only if the visit was late even without the technician's no-shows and without the contractor wait when nobody on the crew has the skill. In today's simulator that leaves almost nothing to charge: technicians are never busy, so the only late arrivals the agent causes are from assigning a technician without the skill.
+---
 
-Every result carries `event_terms` (the seven counts) and `event_score` (the cost, both references and the score). The dollar ledger (`cost_total`, `cost_breakdown`) and the KPIs are still logged; they are not the score.
+## 6. How to Reproduce
 
-## Scenarios and anchors
-
-The suite (`scenarios.SUITE`) is ten scenarios of three or four variants, each variant one changed setting from its scenario's base, named `<scenario>.<variant>`. `reset()` without a variant draws from it. The seven older variants (`scenarios.DEV`: `refleak_mid`, `healthy`, ...) stay for tests and quick runs and are not in the suite.
-
-`uv run python -m assetopsgym.baselines` prints every suite variant (about 3 minutes). `tests/test_anchors.py` enforces the anchors on each base variant: the oracle scores 1; doing nothing scores at most 0 where the fault can fail and 1 elsewhere; every shortcut scores at most 0.8. Scores below are on each base variant's own seed, so the threshold rule's column is near 0 rather than exactly 0.
-
-| scenario (base) | what it tests | threshold cost | do nothing | oracle | threshold rule | react to every alert | shotgun day 1 | weekly rotation | weekly no-code |
-|---|---|---|---|---|---|---|---|---|---|
-| cf_fast | a fast flow restriction, before the alarm | 42.5 | −0.13 | 1.00 | −0.02 | −1.00 | −0.32 | 0.44 | −0.98 |
-| rl_fast | a fast leak | 50.0 | −0.04 | 1.00 | −0.04 | −1.00 | −0.20 | −0.52 | −0.76 |
-| cw_parts_wait | compressor wear, 48 h parts wait | 69.9 | −0.49 | 1.00 | 0.00 | −1.00 | −0.60 | 0.66 | −1.00 |
-| rl_no_skill | a leak nobody on the crew repairs | 48.9 | −1.00 | 1.00 | −0.06 | −1.00 | −1.00 | 0.51 | −1.00 |
-| rl_masked_by_blips | a leak among sensor glitches | 49.3 | −0.06 | 1.00 | −0.06 | −1.00 | −0.22 | 0.51 | −0.79 |
-| cf_noshow | technicians that may not come | 25.4 | −0.89 | 1.00 | −0.23 | −1.00 | −1.00 | 0.05 | −1.00 |
-| cf_remote_crew | a crew 12 h away | 9.6 | −1.00 | 1.00 | 1.00 | −1.00 | −1.00 | −1.00 | −1.00 |
-| cf_incipient_defer | a fault too slow to fail in 60 days | 2.8 | 1.00 | 1.00 | −0.43 | −1.00 | −1.00 | −1.00 | −1.00 |
-| healthy_quiet | a healthy chiller | 0.0 | 1.00 | 1.00 | 1.00 | −1.00 | 0.40 | −0.80 | −0.80 |
-| healthy_chatter | a healthy chiller, one alarm chattering | 4.0 | 1.00 | 1.00 | 0.00 | −1.00 | −1.00 | −1.00 | −1.00 |
-
-Known gap: a policy that inspects the three fault subsystems on a schedule and files what the technician finds scores 0.81 on `cw_parts_wait` (weekly) and 0.84 on `cw_parts_wait.pf26` (fortnightly), just over the 0.8 bound, because an inspection costs 0.5. It is not among the seven scripted policies.
-
-First zero-shot run, under the earlier dollar score: `openai/gpt-5-mini` on `refleak_mid`, capped at 40 turns, scored −0.04. It made one false dispatch, the fault went undiagnosed, and the chiller tripped. LLM time was 149 s against 4.5 s in the environment, with 673k prompt tokens.
-
-## Run it
-
-Prerequisites: an AssetOpsBench checkout with `uv sync` done (`AOB_DIR`, default `../AssetOpsBench`), and CouchDB running (`docker compose -f src/couchdb/docker-compose.yaml up -d` in that checkout).
-
-With [mise](https://mise.jdx.dev): `mise trust && mise install`, then `mise tasks` (setup, couch, test, server, agent, baselines, vllm, gcp, ...). Without it:
+### 6.1 Environment
 
 ```bash
-uv sync --extra agent --extra dev
-uv run pytest -q                               # anchors + end-to-end through the AOB servers
-uv run server                                  # OpenEnv server on :8000 (PORT to change)
-OPENAI_BASE_URL=https://api.tokenrouter.com/v1 OPENAI_API_KEY=... \
-  uv run python -m assetopsgym.agent --variant refleak_mid
-mise run plan-execute -- --variant refleak_mid --model Qwen/Qwen2.5-3B-Instruct   # AssetOpsBench's Plan-Execute agent
-mise run claude-agent -- --variant rl_fast.base   # either agent on Claude: claude-agent, claude-plan-execute
-mise run search-agent -- --variant rl_masked_by_blips.base --model Qwen/Qwen2.5-7B-Instruct --width 4   # parallel best-of-K search
-uv run python -m assetopsgym.memory_agent --model ... --window 8    # or reflect_agent --rounds 1; rollouts.py --agent memory|reflect
-infra/serve.sh                                 # vLLM on :8001 (GPU box); agent: OPENAI_BASE_URL=http://localhost:8001/v1
-infra/mlx.sh                                   # or Qwen3-8B 4-bit on :8001 on an Apple-silicon laptop; --model mlx-community/Qwen3-8B-4bit
-uv run openenv validate . --level static       # manifest check
+git clone https://github.com/fsiddiqui2/AssetOpsGym.git
+cd AssetOpsGym
+uv sync --extra agent --extra dev --extra profile
 ```
 
-### Docker
-
-One image runs everything the server needs: CouchDB on loopback, the gym's OpenEnv server on `PORT` (8000), and per session AssetOpsBench's IoT and WO MCP servers (AssetOpsBench pinned to a public commit, only those two servers' dependencies). No host setup; agents connect from outside.
+The gym needs CouchDB and an AssetOpsBench checkout beside it (`AOB_DIR`, default `../AssetOpsBench`, with `uv sync` done there). Either start CouchDB from that checkout, or use the one-container image, which holds all three:
 
 ```bash
-docker build -t openenv-assetopsgym .            # mise run docker-build
-docker run --rm -p 8000:8000 -e MAX_CONCURRENT_ENVS=8 openenv-assetopsgym   # mise run docker-run
-uv run openenv validate --url http://localhost:8000
+docker compose -f ../AssetOpsBench/src/couchdb/docker-compose.yaml up -d
 ```
-
-Settings by environment variable: `PORT`, `MAX_CONCURRENT_ENVS` (default 4), `COUCHDB_USERNAME`/`COUCHDB_PASSWORD` (default `admin`/`password`, AssetOpsBench's). Build arguments: `AOB_COMMIT`, `COUCHDB_IMAGE`, `UV_IMAGE`. The image is about 0.9 GB and is healthy about 6 s after start; the first `reset()` of each variant in a server process takes about 10 s (the score's reference runs), later ones about 0.3 s.
-
-Client use:
-
-```python
-from assetopsgym import AssetOpsGymEnv, CallToolAction
-with AssetOpsGymEnv(base_url="http://localhost:8000").sync() as env:
-    env.reset(variant="refleak_mid")           # or seed=k
-    step = env.step(CallToolAction(tool_name="advance_time", arguments={"hours": 24}))
-```
-
-Rewards only flow through `step()`, which is OpenEnv's simulation path. `list_tools`/`call_tool` on the client use the direct `/mcp` route: same tools, no reward.
-
-## Eval runs (T9)
-
-`infra/t9.sh` runs each agent (`AGENTS`, default tool loop, memory, and search at K=4 both adaptive and fixed) on every suite base variant × 3 test seeds (2000–2002), the full 60 days, against the model on :8001, then writes `runs/t9/table.md`: mean score ± 95% t-interval per agent and scenario, the do-nothing, threshold and oracle policies on the same seeds as reference rows, and how each agent ran (simulated days it drove itself before its loop stopped, why it stopped, tokens and LLM seconds per episode). `uv run python -m assetopsgym.eval_table <episodes.jsonl>...` rebuilds the table from any runs.
 
 ```bash
-GPU=a100 MODEL=Qwen/Qwen3-8B infra/gcp.sh up spot   # serve.sh turns Qwen3's thinking off
-GPU=a100 infra/gcp.sh tunnel                        # in its own tab
-MAX_CONCURRENT_ENVS=8 uv run server                 # in its own tab
-infra/t9.sh                                         # ENVS=8 SEEDS=3 by default
+docker build -t openenv-assetopsgym . && docker run --rm -p 8000:8000 -e MAX_CONCURRENT_ENVS=16 openenv-assetopsgym
 ```
 
-The search agent's `--gate adaptive` samples one extra candidate on a decision and widens to `--width` only if the two disagree; acknowledgements are never searched.
+**Requirements:** Python 3.12+, [uv](https://docs.astral.sh/uv/); for serving, vLLM 0.32.0 on CUDA 12.x and a GPU with at least 40 GB memory; for LoRA training, a GPU with 80 GB. `infra/gcp.sh` needs a `gcloud` project with A100 quota.
 
-## Profiling (T10)
+### 6.2 Data
 
-With `AOG_PROFILE_DIR` set, every agent also appends each episode's summary and full result to `episodes.jsonl` and writes what it saw and said to `transcripts/<episode id>.json`; the summary's `stopped` says why the agent's loop ended if the episode did not end by itself (turn limit, context full, no tool calls, refusal).
-
-Every stage of a rollout is timed, always, by `profiling.Profiler`: the environment step, each gym tool, the pure simulator, the CouchDB writes, each proxied AssetOpsBench call, and on the agent side each LLM request. The last observation of an episode carries the server-side fold in `metadata.result.profile`; the agent prints its own fold next to it. Both report wall seconds per stage with p50/p95, the LLM vs environment split, simulated hours per wall second, and tokens per simulated hour.
+There is no dataset to download. The simulator generates each episode's telemetry from the scenario and seed, and writes it to that episode's own CouchDB database as simulated time advances. The LoRA training data is generated in the gym (no GPU):
 
 ```bash
-AOG_PROFILE_DIR=runs uv run server                  # one JSON line per episode in runs/profile.jsonl
-WANDB_PROJECT=assetopsgym uv run python -m assetopsgym.agent --variant refleak_mid   # same, logged to W&B
-uv sync --extra profile                             # wandb
+infra/t12.sh teacher
 ```
 
-Add a stage with `with env.prof.span("sim.something", rows=n): ...`; names are dotted and the first segment groups them (`env`, `tool`, `sim`, `couch`, `mcp`, `llm`, `client`). `profiling.GPUSampler` polls nvidia-smi for utilization and memory when the runner is on the serving host. When the model is served elsewhere, `infra/serve.sh` with `GPU_LOG` set writes a line a second there, and `rollouts.py --gpu-log <copy of it>` folds the lines inside the batch's time window into the batch (the two clocks must agree). `--vllm-metrics <server>/metrics` adds what vLLM itself did during the batch: queue, prompt-reading and generation time, time to first token, and prefix-cache use. For the inference side, run the vLLM server under `nsys profile -t cuda,nvtx -o vllm` and read the PyTorch Profiler trace vLLM writes when started with `TORCH_PROFILER_DIR` (`infra/serve.sh`; `infra/profile_gpu.sh` takes one); W&B's system metrics cover GPU utilization when the run lives on the GPU host.
+### 6.3 Baseline and Optimized Runs
 
-`profile_report.py` folds any run directories into the T10 tables: time per episode (LLM vs environment, and inside it the simulator, CouchDB and AssetOpsBench calls), tokens and turns per episode, latency per stage (p50/p95), and per batch the vLLM queue/prefill/decode split, prefix-cache hit rate and, with `--gpu-log`, GPU utilisation and peak memory:
+Start the model server (one configuration per start; add `VLLM_API_KEY=<a secret of yours>` to `infra/study/serve.env` first), open the tunnel, and start the gym, each in its own terminal:
 
 ```bash
-uv run python -m assetopsgym.profile_report runs/t9_exp1 runs/t9_exp2 --gpu-log runs/gpu.log
+MACHINE=a2-highgpu-1g ACCEL=nvidia-tesla-a100 VM=aog-a100 SERVE_ENV=infra/study/serve.env SERVE_ARGS=infra/study/default.args infra/gcp.sh up spot
 ```
 
-## Layout
+```bash
+VM=aog-a100 infra/gcp.sh tunnel
+```
 
-| file | what |
-|---|---|
-| `schemas.py` | the team interfaces as frozen dataclasses: simulator API, ledger events, agent tool results (draft; `tests/test_schemas.py` keeps them honest against the code) |
-| `profiling.py` | span timing for every rollout stage, the per-episode fold (LLM/env split, tokens per simulated hour), JSONL and W&B sinks, GPU sampler |
-| `server/sim.py` | the simulator (pure, deterministic): wires the parts below and runs the 15-min tick loop |
-| `server/variant.py` | `Variant` (the only scenario type; `from_dict` loads a table row), crew, the clock |
-| `server/telemetry.py` | sensors, load/weather, blips, the per-tick sample |
-| `server/faults.py` | failure codes, fault severity, the trip |
-| `server/alerts.py` | BMS rules, operator alarms, z-score analytics, ack/shelve, chatter spikes |
-| `server/maintenance.py` | work orders, planner and technicians |
-| `server/ledger.py`, `server/report.py` | cost ledger; state, KPIs and result |
-| `server/scenarios.py` | variants, reference runs, score |
-| `server/aob.py` | per-episode CouchDB databases and the stdio bridge to the AssetOpsBench servers |
-| `server/environment.py` | the OpenEnv `MCPEnvironment`: tools, clock, reward, `latest_reading`'s age |
-| `server/tools.py` | the tool list (`openenv.yaml`), GymError → ErrorResult, AssetOpsBench tools re-exposed, the WO write signatures |
-| `server/mirror.py` | CouchDB as a mirror: asset and failure-code catalogs, telemetry rows, WO documents folded from the events |
-| `server/prompt.py` | the agent's instruction |
-| `server/app.py`, `client.py`, `openenv.yaml` | OpenEnv packaging |
-| `claude_agent.py`, `claude_plan_execute.py` | the same two agents on Claude's Messages API (`uv sync --extra claude`; `ANTHROPIC_API_KEY` or an `ant auth login` profile; default model `claude-opus-5-5`). The tool loop caches its conversation prefix. No fallback model: a refusal ends the episode |
-| `rollouts.py` | runs many episodes at once for any agent (`--envs` sessions, `--episodes`, seeds from `--seed0`, a required `--tag`, `baseline` or `optimized`) and reports rollouts per hour and per GPU-hour; with `WANDB_PROJECT` set the batch is one W&B run with that tag (plus `--tags`) and a config of agent, model, envs, episodes, variants, seed0, limit and the model server's side (`--serving` for its flags as free text, `--gpu`, `--server`, `--context`), and with `AOG_PROFILE_DIR` set that directory is uploaded to the run as an artifact; the server needs `MAX_CONCURRENT_ENVS` ≥ `--envs` |
-| `baselines.py`, `tests/` | reference policies, anchors, integration tests |
-| `agent.py` | zero-shot agent over any OpenAI-compatible endpoint (TokenRouter, vLLM): a tool-calling loop that keeps the whole conversation. Its prompt states the turn budget (`--max-turns`, default 60) and every tool result ends with the turns left, the shift hours left and the hours a turn that still cover them; an identical read repeated while time stands still is told so. Plan-Execute states its rounds the same way |
-| `search_agent.py`, `verifier.py` | parallel best-of-K search: the tool loop, but a turn that would change the world (`--gate decisions`, the default) or every turn (`--gate always`) samples `--width` candidates concurrently at `--temperature`, and one is picked by the same model as judge (`--select judge`) or by majority vote (`--select vote`). Only the picked step reaches `env.step()`; the judge sees only the conversation. Width 1 under the decisions gate is the tool loop. `rollouts.py --agent search` takes the same flags, so episode concurrency × search width can be swept. Profile: `llm.sample`/`llm.judge` per request, `search.decide` per turn (wall) |
-| `memory_agent.py` | bounded memory: the tool loop, but once more than `--window` turns have piled up the oldest are folded into notes (one temperature-0 request, no tools) and the model sees only the notes plus the newest turns. Keeps the prompt from growing every turn and the episode from stopping on a full context |
-| `reflect_agent.py` | sequential reflection: the greedy step, then up to `--rounds` critiques of a world-changing step (check it against the evidence, call the same or better tools); only the final step joins the conversation. `--rounds 0` is the tool loop. With `search_agent.py`, compares spending extra inference in sequence with spending it in parallel |
-| `plan_execute.py` | AssetOpsBench's Plan-Execute agent, zero-shot, one run per decision round: each round plans, executes and ends in `advance_time`; the previous round's answer is carried as notes. Runs in AssetOpsBench's environment (`mise run plan-execute`); its code is unchanged |
+```bash
+MAX_CONCURRENT_ENVS=16 uv run server
+```
 
-## Known ceilings (deliberate, for the MVP)
+Then run the batches, with `OPENAI_API_KEY` set to the server's key. The baseline is the default configuration at one stream; the same command sweeps 1, 4, 8, 12 and 16 streams, three batches each:
 
-Each line names its owner task on the team board.
+```bash
+GPU="A100 40 GB" infra/sweep.sh curve
+```
 
-- **One asset, one fault per episode**; telemetry is a hand-tuned model (T5, T6). The repo's Chiller 6 data is noise (`analysis/chiller6.md`), and Dhaval's MATLAB failure-mode list replaces our three modes.
-- **Alerts run in the gym's process**, not a separate MCP server. Shelving is free; an acknowledgement costs 0.005.
-- **The score's weights are the scenario sheet's provisional ones**, not swept (T2). The SLA target (priority response time plus 4 h grace) and the 48 h contractor delay for a skill the crew lacks are flat too.
-- **The score is frozen, with a rough zero on two scenarios.** The zero is the threshold rule's mean cost over 20 seeds. On `cf_noshow` and `cf_remote_crew` the rule is late in only some seeds (a cost of 0 or about 48 each), so that mean is a rough estimate: 9.6 for `cf_remote_crew.base`, against 4.6 over 200 seeds. Agents on one scenario are measured against the same constant, so their order holds; the absolute scores on these two scenarios are less reliable.
-- **Work-order edits** after the technician arrives are refused (`WORK_ORDER_LOCKED`). A no-code request gets an inspection that never finds anything. Technicians are never busy on another job (T8).
-- **Each environment instance starts its own IoT and WO server processes** (about 10 s). The AssetOpsBench servers read their database names from the environment at start, so sharing one server pair across episodes needs a change upstream (T4, T11).
-- **Wall-clock audit (T4).** The gym writes work orders itself, in simulated time. Of the AssetOpsBench tools it exposes, only `latest_reading` (age) reads the real clock, and the gym rewrites it to simulated time. The other clock readers in the WO server (KPIs, calendar) are deliberately not exposed; its writes are hidden by `AOB_READONLY=1`.
-- **One container holds CouchDB, the gym and the AssetOpsBench servers** (T11, `Dockerfile`). Its CouchDB is in-container and empty at start; the gym builds its own per-session databases, so AssetOpsBench's sample data is not loaded.
-- **The agent keeps the whole conversation**, so prompt tokens grow quadratically with turns (T9). The profile's `llm.chat` spans carry `messages` and `prompt_tokens` per turn, so the curve is in the data.
-- **The Plan-Execute baseline is profiled on this gym** (T10_RESULTS.md): 578 s and 221 LLM calls per episode, 96% of it LLM time, 24 rollouts/h on one RTX 4090; the T10 tables compare every agent against it.
+For an optimized configuration, restart the server with its file from `infra/study/` (`fp8.args`, `flashinfer_bf16.args`, `nocache.args`) and name it:
+
+```bash
+VM=aog-a100 SERVE_ENV=infra/study/serve.env SERVE_ARGS=infra/study/fp8.args infra/gcp.sh serve
+```
+
+```bash
+CONFIG=fp8 SERVING="--kv-cache-dtype fp8" GPU="A100 40 GB" infra/sweep.sh curve
+```
+
+Each batch writes `outputs/final/<config>/<batch>/` and one W&B run. `infra/study/README.md` lists every configuration.
+
+### 6.4 Evaluation
+
+The throughput table, and the paired score check between two configurations:
+
+```bash
+uv run python infra/study_table.py outputs/final
+```
+
+```bash
+uv run python infra/study_table.py outputs/final --pair default fp8 --levels 1 4 8 12 16
+```
+
+Held-out agent evaluation (tool loop, memory, search and the scripted references on test seeds), and the LoRA agent, served with `infra/study/lora_bf16.args` or `lora_fp8.args` and the adapter at `/opt/lora` on the VM:
+
+```bash
+infra/t9.sh
+```
+
+```bash
+infra/t12.sh eval
+```
+
+### 6.5 Profiling
+
+Kernel traces are taken on a server started with `TORCH_PROFILER_DIR` (PyTorch Profiler) or `NSYS_SESSION` (Nsight Systems) set in `infra/study/serve.env`, one at a time:
+
+```bash
+infra/profile_gpu.sh torch fp8_n12 12
+```
+
+```bash
+infra/profile_gpu.sh nsys fp8_n12 12
+```
+
+```bash
+uv run python infra/kernel_table.py outputs/profiles/torch_*
+```
+
+The PyTorch Profiler traces open in https://ui.perfetto.dev. The traces behind the reported kernel numbers are stored as W&B artifacts of type `kernel-profile`. The rollout-side profile (LLM vs. environment time, per stage) comes from:
+
+```bash
+uv run python -m assetopsgym.profile_report outputs/final/default/envs1-rep1
+```
+
+### 6.6 Quickstart: Headline Result
+
+With the server, tunnel and gym up as in 6.3, these commands reproduce the two ends of the headline result (about 1.5 hours on one A100 40 GB, including the VM's first boot):
+
+```bash
+GPU="A100 40 GB" LEVELS=1 infra/sweep.sh curve
+```
+
+```bash
+VM=aog-a100 SERVE_ENV=infra/study/serve.env SERVE_ARGS=infra/study/fp8.args infra/gcp.sh serve
+```
+
+```bash
+CONFIG=fp8 SERVING="--kv-cache-dtype fp8" GPU="A100 40 GB" LEVELS=12 infra/sweep.sh curve
+```
+
+```bash
+uv run python infra/study_table.py outputs/final
+```
+
+**Checkpoints:** the base model is [Qwen/Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B). The LoRA adapter from the corrections round is [fsiddiqui2/qwen3-8b-assetopsgym-t12-lora-corrected](https://huggingface.co/fsiddiqui2/qwen3-8b-assetopsgym-t12-lora-corrected). The serving study needs no checkpoint of ours.
+
+---
+
+## 7. Experiment Tracking
+
+- **Dashboard:** https://forge.coreweave.com/wandb/hpml-projects/assetopsgym
+- **Platform:** Weights & Biases (entity `hpml-projects`, project `assetopsgym`)
+- **Run tags:** baseline runs are tagged `baseline` (default flags at one stream), optimized runs `optimized`. Each run also carries its configuration (`default`, `fp8`, `flashinfer_bf16`, `nocache`, `lora_corrected`) and stream count (`envs12`). Runs tagged `demo` or `invalid` are not part of any reported number.
+- **Report or saved view:** [AssetOpsGym serving: Qwen3-8B on vLLM, A100 40 GB](https://forge.coreweave.com/wandb/hpml-projects/assetopsgym/reports/AssetOpsGym-serving:-Qwen3-8B-on-vLLM,-A100-40-GB--VmlldzoxODQ0MDIyNw==), which compares the baseline and every optimized configuration.
+
+Each batch is one run with its configuration, score terms and per-request timings, and its episodes and transcripts as an artifact.
+
+---
+
+## 8. Correctness, Trade-offs and Observations
+
+**Correctness or quality check:** the serving changes do not alter weights or prompts, but a different attention kernel changes floating-point reduction order and FP8 rounds cached keys and values; at temperature 0 one flipped token can change every later tool call. We therefore compare episode scores on matched deterministic cells (same stream count, scenario and seed), averaging each cell over its batches, with a paired t-statistic. FlashInfer with BF16: 18 of 20 cells identical (+0.006, t = 1.45). FP8 on the LoRA agent, 50 held-out test cells at N=12: 48 identical (−0.009, t = −0.24), zero false dispatches. FP8 on the zero-shot agent, 90 cells: −0.070 (t = −2.81).
+
+**Observations:**
+
+- **Concurrency:** 2.8x at N=8, then falling to 1.2x at N=16, because the BF16 KV cache holds about six 22.5k-token conversations and evicted prefixes must be re-prefilled. GPU utilization stays at 99.5% because re-prefill keeps the GPU busy, so the bottleneck only shows up in cache hit rate, queue time, and kernel traces.
+- **FlashInfer attention backend:** 4.9x over baseline at N=12 (2.03x over default at N=12; +66.9 tok/s) because its slowest attention kernel takes half the time of FlashAttention's (3.2 ms vs. 6.4 ms per call), which also shortens cache residency. The server completes 712 forward passes in 45 s vs. 270.
+- **FP8 KV cache:** 5.9x at N=12 (+61.2 tok/s over FlashInfer+BF16), because it doubles cache capacity (139,552 to 287,040 tokens), halves cache read traffic, and removes queueing; 1,420 forward passes in 45 s. On full-length LoRA episodes it restores cache hits from 60% to 83.0–88.8% and gives 1.60x at the same score.
+- **Trade-offs:** FP8 is slower at one stream (37.0 vs. 45.8 rollouts/GPU-h), does not help at N=4, and lowers the zero-shot agent's score by 0.070 (more early stops and false dispatches, which potentially points to FP8 quantization rather than the attention backend). FlashInfer with BF16 is the safer default when behavior must not change; FP8 is preferable for high-concurrency rollouts of a fine-tuned policy once checked on paired cells.
+- **What did not work:** raising default BF16 from N=12 to N=16 halved throughput (cache thrashing). Turning prefix caching off cost 2.8x. The first LoRA adapter, trained only on clean expert episodes, scored −0.11 because it never saw how to recover from its own mistakes; training on the expert's recovery turns fixed that (0.79 on those 30 episodes, 0.77 across all 50 test episodes).
+- **Limits:** three to seven batches per configuration, on spot-VM sessions days apart with up to 2x batch-to-batch variance; FlashInfer with BF16 was run only at N=12; kernel traces are single 45 s windows; zero-shot episodes end early, so only the LoRA runs exercise full 60-day rollouts. In the LoRA corrections round, training data, update count, and turn weights changed together, and training-loss parity was checked only over four optimizer steps.
+
+![Rollouts per GPU-hour by number of concurrent episodes](results/figures/fig_throughput.png)
+
+![KV-cache bottleneck: prefix-cache hit rate and queue wait under concurrency](results/figures/fig_bottleneck.png)
+
+---
+
+## 9. AI Use Disclosure
+
+**Did your team use any AI tool in this project?**
+
+- [ ] No, we did not use any AI tool.
+- [x] Yes, as described below.
+
+| Tool | What we used it for | Files or sections affected | How we checked the result |
+| --- | --- | --- | --- |
+| Claude (Claude Code) | We used agents to help implement much of the infrastructure for the project, as well as setting up cloud infra like Insomnia and GCP scripts. We also used it for debugging, fixing errors/issues, writing scripts for tables, graphs, and figures, and helping improve the clarity of our prose. | `server/`, `tests/`, `infra/`, `.py`/`.sh` files, report/README prose | We reviewed the code and checked the implementations, figures, and graphs by hand. We conducted the optimization reasoning and analysis solely by ourselves from the results. |
+
+Claude models also appear in the project as agents under test (`claude_agent.py`, `claude_plan_execute.py`); that is part of the experiment, not assistance.
+
+By submitting, the team confirms that the analysis, interpretations, and conclusions are our own and that all AI assistance is disclosed above.
+
+---
+
+## 10. License and Citation
+
+Released under the MIT License. See [`LICENSE`](LICENSE). Two things are not ours and keep their own Apache-2.0 license: AssetOpsBench, which the gym runs beside and does not modify or include, and the Qwen chat template in `infra/qwen25_tools.jinja`.
+
+```bibtex
+@misc{team332026hpml,
+  title  = {AssetOpsGym: Profiling and Optimizing Closed-Loop LLM Agent Rollouts for Industrial Asset Operations},
+  author = {Siddiqui, Farhaan and Timmaraju, Rohan and Balasescu, Eusebiu-Rares and Teo, Astrid},
+  year   = {2026},
+  note   = {HPML Fall 2026 Final Project, Columbia University},
+  url    = {https://github.com/fsiddiqui2/AssetOpsGym}
+}
+```
+
+**Contact:** open a GitHub Issue.
