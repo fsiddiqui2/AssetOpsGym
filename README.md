@@ -94,6 +94,18 @@ infra/mlx.sh                                   # or Qwen3-8B 4-bit on :8001 on a
 uv run openenv validate . --level static       # manifest check
 ```
 
+### Docker
+
+One image runs everything the server needs: CouchDB on loopback, the gym's OpenEnv server on `PORT` (8000), and per session AssetOpsBench's IoT and WO MCP servers (AssetOpsBench pinned to a public commit, only those two servers' dependencies). No host setup; agents connect from outside.
+
+```bash
+docker build -t openenv-assetopsgym .            # mise run docker-build
+docker run --rm -p 8000:8000 -e MAX_CONCURRENT_ENVS=8 openenv-assetopsgym   # mise run docker-run
+uv run openenv validate --url http://localhost:8000
+```
+
+Settings by environment variable: `PORT`, `MAX_CONCURRENT_ENVS` (default 4), `COUCHDB_USERNAME`/`COUCHDB_PASSWORD` (default `admin`/`password`, AssetOpsBench's). Build arguments: `AOB_COMMIT`, `COUCHDB_IMAGE`, `UV_IMAGE`. The image is about 0.9 GB and is healthy about 6 s after start; the first `reset()` of each variant in a server process takes about 10 s (the score's reference runs), later ones about 0.3 s.
+
 Client use:
 
 ```python
@@ -178,6 +190,6 @@ Each line names its owner task on the team board.
 - **Work-order edits** after the technician arrives are refused (`WORK_ORDER_LOCKED`). A no-code request gets an inspection that never finds anything. Technicians are never busy on another job (T8).
 - **Each environment instance starts its own IoT and WO server processes** (about 10 s). The AssetOpsBench servers read their database names from the environment at start, so sharing one server pair across episodes needs a change upstream (T4, T11).
 - **Wall-clock audit (T4).** The gym writes work orders itself, in simulated time. Of the AssetOpsBench tools it exposes, only `latest_reading` (age) reads the real clock, and the gym rewrites it to simulated time. The other clock readers in the WO server (KPIs, calendar) are deliberately not exposed; its writes are hidden by `AOB_READONLY=1`.
-- **No Docker image yet.** It needs CouchDB and AssetOpsBench beside the gym (T11).
+- **One container holds CouchDB, the gym and the AssetOpsBench servers** (T11, `Dockerfile`). Its CouchDB is in-container and empty at start; the gym builds its own per-session databases, so AssetOpsBench's sample data is not loaded.
 - **The agent keeps the whole conversation**, so prompt tokens grow quadratically with turns (T9). The profile's `llm.chat` spans carry `messages` and `prompt_tokens` per turn, so the curve is in the data.
 - **The Plan-Execute baseline is profiled on this gym** (T10_RESULTS.md): 578 s and 221 LLM calls per episode, 96% of it LLM time, 24 rollouts/h on one RTX 4090; the T10 tables compare every agent against it.
